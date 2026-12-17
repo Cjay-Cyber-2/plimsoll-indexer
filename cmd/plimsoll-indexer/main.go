@@ -27,6 +27,7 @@ import (
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/events"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/graphql"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/horizon"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/mailer"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/netclient"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/secrets"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
@@ -269,6 +270,42 @@ func run(cfg config.Config, loggers *componentLoggers) error {
 			Now:    time.Now,
 		}
 		go every(ctx, cfg.WebhookInterval, log.With("job", "webhooks"), notifier.Run)
+	}
+
+	// The daily anomaly summary email is off unless ANOMALY_EMAIL_PROVIDER is
+	// set; an incomplete configuration stops startup.
+	anomalyCfg, anomalyErr := config.LoadAnomalyEmail()
+	if anomalyErr != nil {
+		return fmt.Errorf("load config: %w", anomalyErr)
+	}
+	if anomalyCfg.Enabled() {
+		sender, senderErr := mailer.New(mailer.Config{
+			Provider: anomalyCfg.Provider,
+			APIKey:   anomalyCfg.APIKey,
+			Domain:   anomalyCfg.MailgunDomain,
+			BaseURL:  anomalyCfg.BaseURL,
+		})
+		if senderErr != nil {
+			return fmt.Errorf("anomaly email: %w", senderErr)
+		}
+		anomalyEmail := &worker.AnomalyEmail{
+			Store:            db,
+			Sender:           sender,
+			From:             anomalyCfg.From,
+			To:               anomalyCfg.To,
+			SendAt:           anomalyCfg.SendAt,
+			SendEmpty:        anomalyCfg.SendEmpty,
+			SubjectPrefix:    anomalyCfg.SubjectPrefix,
+			SupplyDropBps:    anomalyCfg.SupplyDropBps,
+			CoverageMinBps:   anomalyCfg.CoverageMinBps,
+			StaleSupplyAfter: anomalyCfg.StaleSupplyAfter,
+			Log:              log.With("job", "anomaly-email"),
+			Now:              time.Now,
+		}
+		log.Info("anomaly email enabled", "config", anomalyCfg.String())
+		// Checks every minute; each day's summary is sent once, after SendAt.
+		// A tracked job, so shutdown waits for a send in progress to finish.
+		jobs.startEvery(ctx, "anomaly-email", time.Minute, log.With("job", "anomaly-email"), anomalyEmail.Run)
 	}
 
 	if cfg.RetentionDays > 0 {

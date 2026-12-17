@@ -18,7 +18,7 @@ One Go binary with five jobs and an HTTP API:
 | Job | What it does |
 | --- | --- |
 | **Supply poster** | For every listed asset, sums Horizon's per-bucket holdings (trustlines in every auth state, claimable balances, liquidity pools, contract balances) and calls `post_supply` on the coverage ledger with the total and the SHA-256 of the breakdown. Posts when supply changes, or every `REPOST_AFTER` so freshness checks keep passing. Whether a post is due is read from the coverage ledger itself, so a stalled event ingest cannot make it repost on every tick. |
-| **Event ingester** | Reads `asset_listed`, `supply_posted`, `reserve_posted`, `reporter_set`, `reporter_metadata_updated` and `reporter_revoked` from Soroban RPC into Postgres, keeping history past RPC's ~7-day retention. |
+| **Event ingester** | Reads `asset_listed`, `supply_posted`, `reserve_posted`, `reporter_set`, `reporter_metadata_updated` and `reporter_revoked` from Soroban RPC into Postgres, keeping history past RPC's ~7-day retention. Asset succession (`asset_aliased`), tags (`asset_tags_updated`) and freezes (`asset_frozen`, `asset_unfrozen`) are kept as each asset's current state. |
 | **Reporter watcher** | Reads `reporter_set` and `reporter_revoked` from the registry contract on its own cursor every `REPORTER_INTERVAL` (5s, about one ledger), so a new registration appears at `/v1/reporters` immediately instead of waiting for the next ingest or reconcile pass. |
 | **State reconciler** | Reads each listed asset's `get_supply` and `get_report` back from the coverage ledger and reporter profile data from the reporter registry, storing anything newer than ingestion has. RPC serves only about seven days of events, so a longer ingestion gap cannot be repaired from events; the contracts always hold the latest figure. Recovered rows are marked `"source": "chain"` and carry no `tx_hash`. Reading is simulation, so it needs no key and runs even on an instance that cannot sign. |
 | **stellar.toml sync** | Resolves each issuer's `home_domain`, reads its SEP-1 `stellar.toml`, and stores the matching `[[CURRENCIES]]` entry, including `attestation_of_reserve`. Successful fetches are SHA-256 tracked per issuer; changes are logged and can be delivered to registered webhooks. The linked attestation document is downloaded under the same size, time and SSRF limits as reserve documents, hashed, and kept as version history; the asset response exposes `toml.attestation_hash`, `toml.attestation_first_seen_at` and `toml.attestation_changed_at`. |
@@ -27,6 +27,7 @@ One Go binary with five jobs and an HTTP API:
 | **State reconciler** | Reads each listed asset's `get_supply` and `get_report` back from the coverage ledger and stores anything newer than ingestion has. RPC serves only about seven days of events, so a longer ingestion gap cannot be repaired from events; the contracts always hold the latest figure. Recovered rows are marked `"source": "chain"` and carry no `tx_hash`. Reading is simulation, so it needs no key and runs even on an instance that cannot sign. |
 | **stellar.toml sync** | Resolves each issuer's `home_domain`, reads its SEP-1 `stellar.toml`, and stores the matching `[[CURRENCIES]]` entry, including `attestation_of_reserve`. |
 | **Retention** | Nightly, deletes supply snapshots, reserve reports and unreferenced breakdowns older than `RETENTION_DAYS`, then vacuums the affected tables. `0` keeps everything forever. |
+| **Anomaly summary email** | Optional. Once a day at `ANOMALY_EMAIL_SEND_AT` (UTC), emails a summary of the previous 24 hours through SendGrid or Mailgun: supply drops, coverage shortfalls, stale supply, failed reserve-document checks, disputes, freezes and dead-lettered webhooks. Each day's summary is sent once, however many instances run. |
 | **stellar.toml sync** | Resolves each issuer's `home_domain`, reads its SEP-1 `stellar.toml`, and stores the matching `[[CURRENCIES]]` entry, including `attestation_of_reserve`. Successful fetches are SHA-256 tracked per issuer; changes are logged and can be delivered to registered webhooks. |
 
 **Live API:** https://plimsoll-indexer.onrender.com/v1/assets  
@@ -151,6 +152,11 @@ progress logs to estimate the full range.
 | `HEAD /v1/assets/{sac}` | Status only, no response body: `200` if the asset is listed, `404` if not |
 | `GET /v1/assets/{sac}/supply?limit=100` | Supply snapshot history. Each row carries `source`: `event` for a figure decoded from a contract event, with the `tx_hash` that produced it, or `chain` for one recovered from contract state after an ingestion gap, where `tx_hash` is empty. |
 | `GET /v1/assets/{sac}/reports?limit=100` | Reserve report history |
+| `GET /v1/assets/{sac}/succession?max_hops=16` | The asset's alias chain: `successor`, the `contract_resolves_to` asset `coverage()` reads on chain (one hop), the `canonical` asset the whole chain ends at (`null` for a loop or a chain longer than `max_hops`), each asset on the `chain`, and the `predecessors` that name this asset as their successor |
+| `GET /v1/assets/frozen?limit=100&offset=0` | Assets currently frozen on chain, most recently frozen first, with the freeze's `reason`, `frozen_by`, ledger and time, and the asset's `successor` if it has one. `X-Total-Count` and `next_offset` |
+| `GET /v1/assets/{sac}/tags` | The asset's current on-chain tags |
+| `GET /v1/tags` | Every asset tag in use with its asset count, most used first |
+| `GET /v1/tags/{tag}/assets?limit=100&offset=0` | Assets carrying a tag, by code, each with its whole tag set. Tags are case-sensitive Soroban symbols. `X-Total-Count` and `next_offset` |
 | `GET /v1/assets/{sac}/coverage/now` | The `bps`, `tier`, `as_of` and `reporter` of the live report `coverage()` selects, without the asset document. `404` when no live report exists |
 | `GET /v1/assets/{sac}/coverage?from=&to=&interval=1h&min_tier=1` | Coverage time series. Each point uses the latest supply snapshot and the best report posted at or before it, selected and rounded by the same rules as `coverage()` on-chain. `from` and `to` are RFC 3339 timestamps (default: the last 24 hours); `interval` runs from `5m` to `7d`; a request returns at most 1,000 points. |
 | `GET /v1/reporters` | Active registered reporters |
@@ -325,6 +331,40 @@ the replay updates them idempotently instead of deleting them.
 job deletes older snapshots, reports and breakdowns that no surviving snapshot
 still references, then vacuums the affected tables. It logs the row counts it
 removed.
+
+### Anomaly summary email
+
+Set `ANOMALY_EMAIL_PROVIDER` to `sendgrid` or `mailgun` to email operators a
+daily summary. It also needs `ANOMALY_EMAIL_API_KEY` (or
+`ANOMALY_EMAIL_API_KEY_FILE`), `ANOMALY_EMAIL_FROM` and a comma-separated
+`ANOMALY_EMAIL_TO`, plus `ANOMALY_EMAIL_MAILGUN_DOMAIN` for Mailgun; the
+indexer refuses to start with an incomplete configuration. Mailgun's EU region
+is `ANOMALY_EMAIL_API_BASE_URL=https://api.eu.mailgun.net`.
+
+At `ANOMALY_EMAIL_SEND_AT` (`HH:MM` UTC, default `08:00`) the summary covers
+the 24 hours before it:
+
+| Section | Reported when |
+| --- | --- |
+| Coverage shortfalls | The asset's live coverage, chosen and rounded as `coverage()` does on chain, is below `ANOMALY_COVERAGE_MIN_BPS` (default `10000`, 100%) |
+| Supply drops | A snapshot posted in the window fell by `ANOMALY_SUPPLY_DROP_BPS` or more (default `2000`, 20%) against the asset's previous one |
+| Stale supply | The asset's newest supply snapshot is older than `ANOMALY_STALE_SUPPLY_AFTER` (default `24h`), or it has none |
+| Reserve documents | A report posted in the window has a document that did not match its on-chain hash or could not be fetched |
+| Disputes, freezes | A dispute was opened, or an asset frozen, in the window |
+| Webhooks | Deliveries were dead-lettered in the window. Only the endpoint's host is shown, since a URL can carry a token |
+
+Frozen assets and assets aliased to a successor are retired, so they are not
+reported as stale or under-covered. Each section lists 25 rows and counts the
+rest. A day with nothing to report still gets a short "no anomalies" email
+unless `ANOMALY_EMAIL_SEND_EMPTY=false`, so silence never has to be read as
+"all clear".
+
+Every window is recorded in `anomaly_email_runs`, and an instance claims a
+window before sending it, so the summary goes out once however many instances
+run. A send the provider rejects is retried 15 minutes later, up to five
+attempts, with the provider's error kept in `last_error`. An indexer that was
+down at the send time sends the missed summary when it comes back the same day.
+The API key is never logged.
 
 ## Quick start
 

@@ -292,6 +292,160 @@ schemas:
       - address
       - name
       - updated_at
+  SuccessionAsset:
+    type: object
+    description: >-
+      One asset on a succession chain. successor and the alias fields after it
+      describe the alias from this asset and are absent on the asset that ends
+      the chain.
+    properties:
+      sac:
+        type: string
+        example: "CCHPT4TEJDPZQDSUVW3NP6A35ROGV4WEFZKT45SKWYCFZSUB7R5HIM7S"
+      code:
+        type: string
+        example: "PUSD"
+      issuer:
+        type: string
+      listed:
+        type: boolean
+        description: False for an address the indexer has no asset_listed event for
+      frozen:
+        type: boolean
+      successor:
+        type: [string, 'null']
+      aliased_ledger:
+        type: integer
+      aliased_at:
+        type: string
+        format: date-time
+      tx_hash:
+        type: string
+    required:
+      - sac
+      - listed
+      - frozen
+      - successor
+  Succession:
+    type: object
+    properties:
+      sac:
+        type: string
+      successor:
+        type: [string, 'null']
+        description: The asset's own alias, if it has one
+      contract_resolves_to:
+        type: string
+        description: >-
+          The asset coverage() and is_covered() read for sac on chain. The
+          contract follows one alias, so this is successor when there is one
+          and sac otherwise.
+      canonical:
+        type: [string, 'null']
+        description: Where the chain ends; null when it loops or is longer than max_hops
+      hops:
+        type: integer
+        description: Number of aliases followed
+      cycle:
+        type: boolean
+      truncated:
+        type: boolean
+        description: The chain continues past the last asset listed
+      chain:
+        type: array
+        description: The requested asset first, then each successor in turn
+        items:
+          $ref: '#/components/schemas/SuccessionAsset'
+      predecessors:
+        type: array
+        description: Assets that name this one as their successor, newest first
+        items:
+          $ref: '#/components/schemas/SuccessionAsset'
+    required:
+      - sac
+      - successor
+      - contract_resolves_to
+      - canonical
+      - hops
+      - cycle
+      - truncated
+      - chain
+      - predecessors
+  FrozenAsset:
+    type: object
+    properties:
+      sac:
+        type: string
+      code:
+        type: string
+      issuer:
+        type: string
+      listed:
+        type: boolean
+      reason:
+        type: [string, 'null']
+      frozen_by:
+        type: [string, 'null']
+        description: The admin that froze the asset, when the event names it
+      frozen_ledger:
+        type: integer
+        description: Ledger of the freeze in force; a repeated freeze keeps the first
+      frozen_at:
+        type: string
+        format: date-time
+      tx_hash:
+        type: string
+      successor:
+        type: [string, 'null']
+        description: The asset's registered alias, if any
+    required:
+      - sac
+      - listed
+      - reason
+      - frozen_by
+      - frozen_ledger
+      - frozen_at
+      - successor
+  TagCount:
+    type: object
+    properties:
+      tag:
+        type: string
+        example: "stablecoin"
+      assets:
+        type: integer
+        example: 3
+    required:
+      - tag
+      - assets
+  TaggedAsset:
+    type: object
+    properties:
+      sac:
+        type: string
+      code:
+        type: string
+      issuer:
+        type: string
+      listed:
+        type: boolean
+      tags:
+        type: array
+        description: The asset's whole current tag set, in name order
+        items:
+          type: string
+      tagged_ledger:
+        type: integer
+        description: Ledger of the event that set these tags
+      tagged_at:
+        type: string
+        format: date-time
+    required:
+      - sac
+      - listed
+      - tags
+      - tagged_ledger
+      - tagged_at
   Webhook:
     type: object
     properties:

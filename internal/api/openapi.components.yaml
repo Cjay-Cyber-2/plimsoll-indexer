@@ -273,6 +273,59 @@ schemas:
       - overdue_count
       - as_of
       - assets
+  Surplus:
+    type: object
+    description: >
+      One capture of an asset's coverage sitting above the floor its active
+      groups require of it.
+    properties:
+      sac:
+        type: string
+      group_id:
+        type: string
+        description: The group whose policy set the binding floor
+      coverage_bps:
+        type: integer
+      floor_bps:
+        type: integer
+      surplus_bps:
+        type: integer
+        description: coverage_bps minus floor_bps; always greater than zero
+      surplus_amount:
+        type: string
+        description: Reserves beyond what the floor requires, in the asset's own units
+      supply_amount:
+        type: string
+      reserve_amount:
+        type: string
+      tier:
+        type: string
+        description: Tier of the report the coverage figure came from
+      as_of:
+        type: string
+        format: date-time
+      ledger:
+        type: integer
+      closed_at:
+        type: string
+        format: date-time
+      event_id:
+        type: string
+        description: The event that moved the asset's coverage to this surplus
+    required:
+      - sac
+      - group_id
+      - coverage_bps
+      - floor_bps
+      - surplus_bps
+      - surplus_amount
+      - supply_amount
+      - reserve_amount
+      - tier
+      - as_of
+      - ledger
+      - closed_at
+      - event_id
   ReporterAnchor:
     type: [object, "null"]
     description: >

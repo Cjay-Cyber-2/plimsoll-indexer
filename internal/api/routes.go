@@ -849,6 +849,51 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/surplus",
+			Handle:  (*Server).surplus,
+			Doc: `
+summary: Get an asset's excess coverage over its configured floor
+description: >
+  Each row is a point at which the asset's coverage stood above the floor its
+  active groups require of it, newest first. Captured when the supply snapshot
+  or reserve report that produced it was indexed, not computed on read: the
+  next supply post replaces the figures behind a surplus, so only a capture can
+  answer when and by how much. surplus_bps is coverage_bps minus floor_bps and
+  surplus_amount the reserves beyond what the floor requires, in the asset's
+  own units. group_id is the group whose policy set the binding floor. An
+  asset in no active group, or never above its floor, has no rows.
+operationId: getAssetSurplus
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - $ref: '#/components/parameters/Limit'
+responses:
+  '200':
+    description: The asset's captured excess coverage
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            sac:
+              type: string
+            surplus:
+              type: array
+              items:
+                $ref: '#/components/schemas/Surplus'
+          required: [sac, surplus]
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    $ref: '#/components/responses/AssetNotFound'
+  '501':
+    description: The configured store does not capture surplus
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/assets/{sac}/credibility-weights",
 			Handle:  (*Server).credibilityWeights,
 			Doc: `

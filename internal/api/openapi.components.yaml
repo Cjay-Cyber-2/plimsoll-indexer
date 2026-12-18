@@ -205,6 +205,74 @@ schemas:
               format: date-time
           required: [group_id, min_coverage_bps, updated_ledger, updated_at]
     required: [sac, floor_bps, coverage_bps, meets_floor, groups]
+  ReporterCadence:
+    type: object
+    description: >
+      When a reporter's next reserve report falls due for each asset they
+      cover, derived from the indexer's reporter staleness threshold.
+    properties:
+      address:
+        type: string
+      interval_seconds:
+        type: [integer, "null"]
+        description: The staleness threshold deadlines are measured with; null when the check is disabled
+      next_due_at:
+        type: [string, "null"]
+        format: date-time
+        description: Soonest deadline across the reporter's assets; null with no interval or no reports
+      next_due_sac:
+        type: [string, "null"]
+        description: The asset next_due_at belongs to
+      overdue:
+        type: boolean
+        description: Whether at least one asset is past its deadline
+      overdue_count:
+        type: integer
+      as_of:
+        type: string
+        format: date-time
+        description: The time the deadlines were evaluated against
+      assets:
+        type: array
+        description: One entry per asset the reporter has reported on, soonest deadline first
+        items:
+          type: object
+          properties:
+            sac:
+              type: string
+            tier:
+              type: string
+              description: Tier of this reporter's most recent report for the asset
+            last_report_as_of:
+              type: string
+              format: date-time
+            last_report_posted_at:
+              type: string
+              format: date-time
+            due_at:
+              type: [string, "null"]
+              format: date-time
+            overdue:
+              type: boolean
+            overdue_by_seconds:
+              type: [integer, "null"]
+          required:
+            - sac
+            - tier
+            - last_report_as_of
+            - last_report_posted_at
+            - due_at
+            - overdue
+            - overdue_by_seconds
+    required:
+      - address
+      - interval_seconds
+      - next_due_at
+      - next_due_sac
+      - overdue
+      - overdue_count
+      - as_of
+      - assets
   ReporterAnchor:
     type: [object, "null"]
     description: >

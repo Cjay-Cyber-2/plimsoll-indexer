@@ -367,6 +367,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 			ReporterRegistryID: cfg.ReporterRegistryID,
 		},
 		CORS:                 cfg.CORSOrigins,
+		ReporterInterval:     cfg.ReporterStaleThreshold,
 		Log:                  loggers.api.With("component", "api"),
 		Now:                  time.Now,
 		Build:                build,

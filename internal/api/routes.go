@@ -1271,6 +1271,48 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/reporters/{address}/cadence",
+			Handle:  (*Server).cadence,
+			Doc: `
+summary: Get when a reporter's next reserve report falls due
+description: >
+  A reporter keeps an asset's coverage alive by posting a reserve figure at
+  least as often as the indexer's reporter staleness threshold; past that the
+  figure is stale and the asset stops counting as covered however large the
+  reserve is. This turns that threshold into the dates it implies: a deadline
+  per asset the reporter covers, which of them have passed, and the soonest one
+  overall. Deadlines run from each report's as_of, the figure's own date, which
+  is the timestamp the contract's freshness check measures, so a back-dated
+  figure falls due again sooner. interval_seconds, next_due_at and every
+  due_at are null when the threshold is disabled, in which case nothing is ever
+  due.
+operationId: getReporterCadence
+parameters:
+  - $ref: '#/components/parameters/ReporterAddress'
+responses:
+  '200':
+    description: The reporter's reporting deadlines
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ReporterCadence'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    description: No reporter with this address is indexed
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '501':
+    description: The configured store does not index reporter cadence
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/breakdowns/{hash}",
 			Handle:  (*Server).breakdown,
 			Doc: `

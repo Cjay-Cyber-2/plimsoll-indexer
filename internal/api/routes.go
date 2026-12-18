@@ -812,6 +812,43 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/floor",
+			Handle:  (*Server).floor,
+			Doc: `
+summary: Get the coverage floor configured for an asset
+description: >
+  The minimum coverage the asset's policy requires of it, in basis points.
+  It comes from the asset groups the coverage ledger has put the asset in:
+  each active group carries a min_coverage_bps, an asset in several groups has
+  to satisfy all of them, so floor_bps is the strictest of them and groups
+  lists the ones it came from. floor_bps is null when no active group names the
+  asset, which is the case for most assets; a removed group requires nothing of
+  its former members and is left out. coverage_bps is the asset's current
+  coverage for comparison, and meets_floor is null when either figure is
+  unknown rather than guessing.
+operationId: getAssetCoverageFloor
+parameters:
+  - $ref: '#/components/parameters/SAC'
+responses:
+  '200':
+    description: The asset's configured coverage floor
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/CoverageFloor'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    $ref: '#/components/responses/AssetNotFound'
+  '501':
+    description: The configured store does not index asset groups
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/assets/{sac}/credibility-weights",
 			Handle:  (*Server).credibilityWeights,
 			Doc: `

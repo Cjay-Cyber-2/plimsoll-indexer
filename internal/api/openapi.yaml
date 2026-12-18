@@ -720,6 +720,39 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /v1/assets/{sac}/floor:
+    get:
+      summary: Get the coverage floor configured for an asset
+      description: >
+        The minimum coverage the asset's policy requires of it, in basis points.
+        It comes from the asset groups the coverage ledger has put the asset in:
+        each active group carries a min_coverage_bps, an asset in several groups has
+        to satisfy all of them, so floor_bps is the strictest of them and groups
+        lists the ones it came from. floor_bps is null when no active group names the
+        asset, which is the case for most assets; a removed group requires nothing of
+        its former members and is left out. coverage_bps is the asset's current
+        coverage for comparison, and meets_floor is null when either figure is
+        unknown rather than guessing.
+      operationId: getAssetCoverageFloor
+      parameters:
+        - $ref: '#/components/parameters/SAC'
+      responses:
+        '200':
+          description: The asset's configured coverage floor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CoverageFloor'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '404':
+          $ref: '#/components/responses/AssetNotFound'
+        '501':
+          description: The configured store does not index asset groups
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /v1/assets/{sac}/credibility-weights:
     get:
       summary: Get each reporter's share of the stake behind an asset's reports
@@ -1663,6 +1696,42 @@ components:
                 type: string
             required: [sac, report_as_of, disputer, hold_until_ledger, opened_ledger, opened_at, tx_hash]
       required: [address, locked, unlock_ledger, as_of_ledger, disputes]
+    CoverageFloor:
+      type: object
+      description: >
+        The minimum coverage an asset's policy requires of it, derived from the
+        active asset groups the coverage ledger has put it in.
+      properties:
+        sac:
+          type: string
+        floor_bps:
+          type: [integer, "null"]
+          description: >
+            Strictest min_coverage_bps among the asset's active groups; null when
+            no active group names the asset
+        coverage_bps:
+          type: [integer, "null"]
+          description: The asset's current coverage, null until it has both a supply snapshot and a qualifying report
+        meets_floor:
+          type: [boolean, "null"]
+          description: Whether coverage_bps is at or above floor_bps; null when either is unknown
+        groups:
+          type: array
+          description: The asset's active groups, strictest policy first
+          items:
+            type: object
+            properties:
+              group_id:
+                type: string
+              min_coverage_bps:
+                type: integer
+              updated_ledger:
+                type: integer
+              updated_at:
+                type: string
+                format: date-time
+            required: [group_id, min_coverage_bps, updated_ledger, updated_at]
+      required: [sac, floor_bps, coverage_bps, meets_floor, groups]
     ReporterAnchor:
       type: [object, "null"]
       description: >

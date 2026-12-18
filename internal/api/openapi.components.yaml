@@ -169,6 +169,42 @@ schemas:
               type: string
           required: [sac, report_as_of, disputer, hold_until_ledger, opened_ledger, opened_at, tx_hash]
     required: [address, locked, unlock_ledger, as_of_ledger, disputes]
+  CoverageFloor:
+    type: object
+    description: >
+      The minimum coverage an asset's policy requires of it, derived from the
+      active asset groups the coverage ledger has put it in.
+    properties:
+      sac:
+        type: string
+      floor_bps:
+        type: [integer, "null"]
+        description: >
+          Strictest min_coverage_bps among the asset's active groups; null when
+          no active group names the asset
+      coverage_bps:
+        type: [integer, "null"]
+        description: The asset's current coverage, null until it has both a supply snapshot and a qualifying report
+      meets_floor:
+        type: [boolean, "null"]
+        description: Whether coverage_bps is at or above floor_bps; null when either is unknown
+      groups:
+        type: array
+        description: The asset's active groups, strictest policy first
+        items:
+          type: object
+          properties:
+            group_id:
+              type: string
+            min_coverage_bps:
+              type: integer
+            updated_ledger:
+              type: integer
+            updated_at:
+              type: string
+              format: date-time
+          required: [group_id, min_coverage_bps, updated_ledger, updated_at]
+    required: [sac, floor_bps, coverage_bps, meets_floor, groups]
   ReporterAnchor:
     type: [object, "null"]
     description: >

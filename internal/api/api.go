@@ -61,6 +61,14 @@ type Reader interface {
 	ReportHistoryCount(ctx context.Context, sac string) (int64, error)
 	// AssetReporterStakes backs the per-asset credibility weights.
 	AssetReporterStakes(ctx context.Context, sac string, minTier uint32) ([]coverage.ReporterStake, error)
+	// AssetTierReports and AssetDiversity back the per-asset tier breakdown
+	// (#282, #284).
+	AssetTierReports(ctx context.Context, sac string) ([]coverage.ReporterTierReports, error)
+	AssetDiversity(ctx context.Context, sac string) (*coverage.Diversity, error)
+	// TimeLockedActions backs /v1/admin/time-locked-actions (#285).
+	TimeLockedActions(ctx context.Context, status, contract string, limit int) ([]store.TimeLockedAction, error)
+	// ContractCodeEpochs backs /v1/contracts/{contract}/versions (#283).
+	ContractCodeEpochs(ctx context.Context, contract string) ([]store.CodeEpoch, error)
 	Disputes(ctx context.Context, sac, status string, limit, offset int) ([]coverage.Dispute, error)
 	Reporters(ctx context.Context, includeDeleted bool) ([]coverage.Reporter, error)
 	Breakdown(ctx context.Context, hash string) ([]byte, error)
@@ -326,6 +334,8 @@ type reporterJSON struct {
 	Role string `json:"role"`
 	// Tier is null for a reporter who has never posted a reserve report.
 	Tier *string `json:"tier"`
+	// Anchor is the last stellar.toml verification; null until the first one.
+	Anchor *coverage.ReporterAnchor `json:"anchor"`
 	coverage.Reporter
 }
 
@@ -1520,6 +1530,10 @@ func (s *Server) reporters(w http.ResponseWriter, r *http.Request) {
 	out := make([]reporterJSON, 0, len(page))
 	for _, rep := range page {
 		out = append(out, toReporter(rep))
+	}
+	if err := s.attachAnchors(r.Context(), out); err != nil {
+		s.fail(w, err)
+		return
 	}
 	body := map[string]any{"reporters": out}
 	if next != nil {

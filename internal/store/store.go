@@ -303,9 +303,19 @@ func saveRawEvent(ctx context.Context, tx pgx.Tx, r soroban.RawEvent) error {
 	if topics == nil {
 		topics = []string{}
 	}
+	// #283: the event is stamped with the code epoch it falls in, if the
+	// indexer knows one; otherwise the code stays NULL rather than guessed.
 	_, err := tx.Exec(ctx, `
-		INSERT INTO raw_events (id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr, protocol_version)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO raw_events
+		  (id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr, protocol_version,
+		   contract_wasm_hash, contract_version)
+		SELECT $1, $2, $3, $4, $5, $6, $7, $8, e.wasm_hash, e.version
+		FROM (SELECT 1) AS one
+		LEFT JOIN LATERAL (
+		    SELECT wasm_hash, version FROM contract_code_epochs
+		    WHERE contract = $2 AND starts_after < $1
+		    ORDER BY starts_after DESC LIMIT 1
+		) e ON true
 		ON CONFLICT (id) DO NOTHING`,
 		r.ID, r.Contract, int64(r.Ledger), closedAt, r.TxHash, topics, r.ValueXDR, r.ProtocolVersion)
 	if err != nil {
@@ -438,6 +448,16 @@ func applyEvent(ctx context.Context, tx pgx.Tx, ev any) (bool, error) {
 	var tag pgconn.CommandTag
 	var err error
 	switch e := ev.(type) {
+	case soroban.ReportDisputed:
+		tag, err = applyReportDisputed(ctx, tx, e)
+	case soroban.DisputeResolved:
+		tag, err = applyDisputeResolved(ctx, tx, e)
+	case soroban.AssetGroupSet:
+		tag, err = applyAssetGroupSet(ctx, tx, e)
+	case soroban.AssetGroupRemoved:
+		tag, err = applyAssetGroupRemoved(ctx, tx, e)
+	case soroban.GroupCoverageUpdated:
+		tag, err = applyGroupCoverage(ctx, tx, e)
 	case soroban.AssetListed:
 		tag, err = tx.Exec(ctx, `
 			INSERT INTO assets (sac, code, issuer, listed_ledger, listed_at, event_id)
@@ -519,9 +539,26 @@ func applyEvent(ctx context.Context, tx pgx.Tx, ev any) (bool, error) {
 	case soroban.ThresholdsUpdated:
 		// Acknowledged idempotently; there is no table for it yet.
 		return false, nil
+	case soroban.UpgradeProposed:
+		tag, err = applyUpgradeProposed(ctx, tx, e)
+	case soroban.UpgradeExecuted:
+		tag, err = applyUpgradeExecuted(ctx, tx, e)
+	case soroban.UpgradeCancelled:
+		tag, err = applyUpgradeCancelled(ctx, tx, e)
 	}
 	if err != nil {
 		return false, fmt.Errorf("apply %T: %w", ev, err)
+	}
+	if e, ok := ev.(soroban.ReservePosted); ok {
+		if err := saveProofHash(ctx, tx, e); err != nil {
+			return false, err
+		}
+		// #284: the diversity row always includes the newest report.
+		if tag.RowsAffected() > 0 {
+			if err := refreshDiversity(ctx, tx, e.SAC); err != nil {
+				return false, err
+			}
+		}
 	}
 	return tag.RowsAffected() > 0, nil
 }
@@ -2066,6 +2103,9 @@ func (s *Store) SaveChainReport(ctx context.Context, sac string, r coverage.Repo
 	}
 	added := tag.RowsAffected() > 0
 	if added {
+		if err := refreshDiversity(ctx, s.pool, sac); err != nil {
+			return false, err
+		}
 		if err := s.RefreshLatestCoverage(ctx); err != nil {
 			return false, err
 		}

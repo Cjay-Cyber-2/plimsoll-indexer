@@ -812,6 +812,37 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/tier-breakdown",
+			Handle:  (*Server).tierBreakdown,
+			Doc: `
+summary: Get each reporter's contribution to each tier of an asset's reserve evidence
+description: >
+  For every reporter that has posted a reserve report for the asset, how many
+  reports they posted at each tier, their latest at each, whether it is that
+  tier's latest report, and whether it is the report coverage is computed from
+  at min_tier (the contract's rule: the latest report among tiers at or above
+  min_tier, ties to the stronger tier). All three tiers are listed, strongest
+  first, so an empty tier shows. Reporters are ordered by report count, then
+  address; revoked reporters are included with registered false. diversity is
+  the asset's concentration metric, recomputed with every report.
+operationId: getTierBreakdown
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - $ref: '#/components/parameters/MinTier'
+responses:
+  '200':
+    description: Per-reporter tier contribution
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/TierBreakdown'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    $ref: '#/components/responses/AssetNotFound'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/assets/{sac}/credibility-weights",
 			Handle:  (*Server).credibilityWeights,
 			Doc: `
@@ -1171,6 +1202,69 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/proof",
+			Handle:  (*Server).reserveProof,
+			Doc: `
+summary: Get the latest merkle reserve proof hash of an asset
+description: >
+  The merkle root of reserve evidence attached to the asset's most recent
+  report, by as_of, that carries one, with the report it belongs to. A newer
+  report without a proof does not hide it, so compare as_of before relying on
+  it. The hash is served as the reporter posted it; the indexer does not verify
+  the evidence behind it.
+operationId: getReserveProof
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - $ref: '#/components/parameters/MinTier'
+responses:
+  '200':
+    description: Latest proof hash
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ReserveProof'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    description: The asset is not listed (asset_not_listed), or no report at this tier carries a proof (proof_not_found)
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/reporters/{address}/stake-lock",
+			Handle:  (*Server).stakeLock,
+			Doc: `
+summary: Get whether open disputes hold a reporter's stake, and until when
+description: >
+  A reporter's stake is locked while a watcher's dispute on one of their
+  reports is open and its hold has not ended. unlock_ledger is the first ledger
+  at which no current dispute holds it; it comes sooner if the disputes are
+  resolved. Derived from the coverage ledger's dispute events as indexed up to
+  as_of_ledger.
+operationId: getReporterStakeLock
+parameters:
+  - $ref: '#/components/parameters/ReporterAddress'
+responses:
+  '200':
+    description: Stake lock status
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/StakeLock'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    description: No reporter with this address is indexed
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/breakdowns/{hash}",
 			Handle:  (*Server).breakdown,
 			Doc: `
@@ -1208,6 +1302,81 @@ responses:
       application/json:
         schema:
           $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/admin/time-locked-actions",
+			Handle:  (*Server).timeLockedActions,
+			Doc: `
+summary: List time-locked admin actions on the Plimsoll contracts
+description: >
+  Admin actions that cannot run until a ledger delay has passed. Today these are
+  contract upgrades on the coverage ledger and the reporter registry: the admin
+  proposes a wasm hash with propose_upgrade, and execute_upgrade can install it
+  from executable_at_ledger on. A new proposal replaces the pending one
+  (superseded) and restarts the clock. Pending actions by default, soonest
+  executable first. ready and ledgers_remaining are against latest_ledger, the
+  latest ledger the indexer has scanned, and are null for a resolved action.
+  Read-only and unauthenticated: every field comes from public contract events.
+operationId: listTimeLockedActions
+parameters:
+  - name: status
+    in: query
+    description: Which actions to list.
+    schema:
+      type: string
+      enum: [pending, executed, cancelled, superseded, all]
+      default: pending
+  - name: contract
+    in: query
+    description: Only actions on this contract.
+    schema:
+      type: string
+      pattern: '^C[A-Z2-7]{55}$'
+  - $ref: '#/components/parameters/Limit'
+responses:
+  '200':
+    description: Time-locked actions
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/TimeLockedActions'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/contracts/{contract}/versions",
+			Handle:  (*Server).contractVersions,
+			Doc: `
+summary: List the code a Plimsoll contract has run
+description: >
+  The contract's code history as the indexer has seen it, oldest first: one
+  epoch per upgrade_executed event, and the live code read from the contract
+  instance. An epoch covers every event with an id after starts_after, up to
+  the next epoch. version is the contract's own version() for that code, null
+  when the contract does not export one or the code was replaced before the
+  indexer could read it. Every stored event carries the wasm hash and version
+  of its epoch, or null when it predates every epoch the indexer knows, so a
+  decoder can tell which code wrote an event before relying on its meaning.
+operationId: getContractVersions
+parameters:
+  - name: contract
+    in: path
+    required: true
+    description: Contract address
+    schema:
+      type: string
+      pattern: '^C[A-Z2-7]{55}$'
+responses:
+  '200':
+    description: Code epochs, oldest first
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ContractVersions'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'`,
 		},
 		{
 			Method:  "GET",

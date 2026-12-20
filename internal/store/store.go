@@ -479,8 +479,9 @@ func applyEvent(ctx context.Context, tx pgx.Tx, ev any) (bool, error) {
 		tag, err = tx.Exec(ctx, `
 			INSERT INTO reserve_reports
 			  (event_id, sac, tier, amount, as_of, reporter, doc_hash, doc_uri, posted_ledger, posted_at, tx_hash, source, protocol_version)
-			VALUES ($1, $2, $3, $4::numeric, $5, $6, $7, $8, $9, $10, $11, 'event', $12)
-			ON CONFLICT (event_id) DO NOTHING`,
+			SELECT $1, $2, $3, $4::numeric, $5, $6, $7, $8, $9, $10, $11, 'event', $12
+			WHERE NOT EXISTS (SELECT 1 FROM reserve_reports WHERE event_id = $1)
+			ON CONFLICT (event_id, posted_at) DO NOTHING`,
 			e.ID, e.SAC, int16(e.Tier), e.Amount.String(), e.AsOf, e.Reporter, e.DocHash, e.DocURI,
 			int64(e.Ledger), e.ClosedAt, e.TxHash, e.ProtocolVersion)
 	case soroban.ReporterSet:
@@ -1202,7 +1203,8 @@ func (s *Store) SeriesReports(ctx context.Context, sac string, from, to time.Tim
 		)
 		SELECT tier, amount::text, as_of, posted_at, reporter, doc_hash, doc_uri, tx_hash, source,
 		       COALESCE(doc_check, ''), protocol_version
-		FROM reserve_reports WHERE event_id IN (SELECT event_id FROM needed)
+		FROM reserve_reports
+		WHERE event_id IN (SELECT event_id FROM needed) AND posted_at <= $3
 		ORDER BY posted_at, as_of`, sac, from, to)
 }
 
@@ -2092,7 +2094,7 @@ func (s *Store) SaveChainReport(ctx context.Context, sac string, r coverage.Repo
 		WHERE NOT EXISTS (
 		    SELECT 1 FROM reserve_reports WHERE sac = $2 AND tier = $3 AND as_of >= $5
 		)
-		ON CONFLICT (event_id) DO NOTHING`,
+		ON CONFLICT (event_id, posted_at) DO NOTHING`,
 		chainReportID(sac, r.Tier, r.AsOf), sac, int16(r.Tier), r.Amount.String(), r.AsOf,
 		r.Reporter, r.DocHash, r.DocURI, r.PostedAt)
 	if err != nil {
@@ -2135,14 +2137,23 @@ func (r PruneResult) Total() int64 {
 // Prune deletes snapshots, reports and breakdowns posted before cutoff. A
 // breakdown is kept while any surviving snapshot still refers to it, because
 // /v1/breakdowns/{hash} must keep serving the bytes behind a live hash.
+//
+// Months of reports that expired as a whole are dropped first, so only the
+// month the cutoff falls in is deleted row by row.
 func (s *Store) Prune(ctx context.Context, cutoff time.Time) (PruneResult, error) {
+	var out PruneResult
+	dropped, err := s.dropReportPartitions(ctx, cutoff)
+	out.ReserveReports = dropped
+	if err != nil {
+		return out, fmt.Errorf("prune reserve reports: %w", err)
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return PruneResult{}, err
+		return out, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var out PruneResult
 	tag, err := tx.Exec(ctx, `DELETE FROM supply_snapshots WHERE posted_at < $1`, cutoff)
 	if err != nil {
 		return out, fmt.Errorf("prune supply snapshots: %w", err)
@@ -2153,7 +2164,7 @@ func (s *Store) Prune(ctx context.Context, cutoff time.Time) (PruneResult, error
 	if err != nil {
 		return out, fmt.Errorf("prune reserve reports: %w", err)
 	}
-	out.ReserveReports = tag.RowsAffected()
+	out.ReserveReports += tag.RowsAffected()
 
 	tag, err = tx.Exec(ctx, `
 		DELETE FROM breakdowns b

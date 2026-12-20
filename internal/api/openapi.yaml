@@ -53,6 +53,29 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /v1/health/db:
+    get:
+      summary: Database health, latency and connection pool
+      description: >
+        Runs a trivial query, bounded to two seconds, and reports how long it took
+        with the state of the connection pool. It is separate from /healthz, which
+        neither runs nor waits for it.
+      operationId: getDatabaseHealth
+      responses:
+        '200':
+          description: The database answered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatabaseHealth'
+        '503':
+          description: >
+            The query failed or timed out. The code is db_unavailable and details
+            holds the same fields as the 200 response, with ok false.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /metrics:
     get:
       summary: Prometheus metrics
@@ -2820,6 +2843,30 @@ components:
         - min_bps
         - min_tier
         - created_at
+    DatabaseHealth:
+      type: object
+      properties:
+        ok:
+          type: boolean
+          example: true
+        latencyMs:
+          type: number
+          description: |
+            Milliseconds the query took, waiting for a pooled connection included.
+          example: 0.412
+        openConnections:
+          type: integer
+          description: Connections in the pool, in use or not.
+          example: 4
+        idleConnections:
+          type: integer
+          description: Connections no query is using.
+          example: 3
+      required:
+        - ok
+        - latencyMs
+        - openConnections
+        - idleConnections
     ErrorResponse:
       type: object
       description: |

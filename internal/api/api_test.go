@@ -125,6 +125,10 @@ func (f *fake) AssetReporterStakes(_ context.Context, s string, minTier uint32) 
 }
 func (f *fake) Ping(context.Context) error { return nil }
 
+func (f *fake) DBHealth(context.Context) (store.DBHealth, error) {
+	return store.DBHealth{Latency: 1500 * time.Microsecond, OpenConnections: 4, IdleConnections: 3}, nil
+}
+
 func (f *fake) ListAssets(context.Context) ([]coverage.Asset, error) {
 	return f.assets, nil
 }

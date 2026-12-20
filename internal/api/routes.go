@@ -71,6 +71,33 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/health/db",
+			Handle:  (*Server).dbHealth,
+			Doc: `
+summary: Database health, latency and connection pool
+description: >
+  Runs a trivial query, bounded to two seconds, and reports how long it took
+  with the state of the connection pool. It is separate from /healthz, which
+  neither runs nor waits for it.
+operationId: getDatabaseHealth
+responses:
+  '200':
+    description: The database answered
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/DatabaseHealth'
+  '503':
+    description: >
+      The query failed or timed out. The code is db_unavailable and details
+      holds the same fields as the 200 response, with ok false.
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/metrics",
 			Handle:  (*Server).metrics,
 			Doc: `

@@ -27,6 +27,8 @@ One Go binary with five jobs and an HTTP API:
 | **State reconciler** | Reads each listed asset's `get_supply` and `get_report` back from the coverage ledger and stores anything newer than ingestion has. RPC serves only about seven days of events, so a longer ingestion gap cannot be repaired from events; the contracts always hold the latest figure. Recovered rows are marked `"source": "chain"` and carry no `tx_hash`. Reading is simulation, so it needs no key and runs even on an instance that cannot sign. |
 | **stellar.toml sync** | Resolves each issuer's `home_domain`, reads its SEP-1 `stellar.toml`, and stores the matching `[[CURRENCIES]]` entry, including `attestation_of_reserve`. |
 | **Retention** | Nightly, deletes supply snapshots, reserve reports and unreferenced breakdowns older than `RETENTION_DAYS`, then vacuums the affected tables. `0` keeps everything forever. |
+| **Partitions** | Hourly, makes sure `reserve_reports` has a partition for this month and the next two. |
+| **Backup** | Copies the database to S3-compatible storage every `BACKUP_INTERVAL` and keeps the newest `BACKUP_KEEP`. Off until `BACKUP_S3_BUCKET` is set. |
 | **stellar.toml sync** | Resolves each issuer's `home_domain`, reads its SEP-1 `stellar.toml`, and stores the matching `[[CURRENCIES]]` entry, including `attestation_of_reserve`. Successful fetches are SHA-256 tracked per issuer; changes are logged and can be delivered to registered webhooks. |
 
 **Live API:** https://plimsoll-indexer.onrender.com/v1/assets  
@@ -158,6 +160,7 @@ progress logs to estimate the full range.
 | Method and path | Returns |
 | --- | --- |
 | `GET /healthz` | `{status, ingested_to_ledger, last_event_ledger, last_event_at, last_event_age_seconds}` |
+| `GET /v1/health/db` | `{ok, latencyMs, openConnections, idleConnections}` from a trivial query bounded to 2 seconds. `503 db_unavailable` when it fails, with the same fields under `details`. `/healthz` does not depend on it |
 | `GET /metrics` | Prometheus gauges: `plimsoll_rpc_last_seen_ledger` per RPC endpoint and `plimsoll_rpc_ledger_drift_ledgers`, the spread between them |
 | `GET /v1/network` | Contract ids, RPC and Horizon URLs |
 | `GET /v1/assets?limit=50&cursor=<opaque>&min_tier=1` | Paginated assets (default limit 50, maximum 200) with latest supply, latest report per tier, coverage and stellar.toml data. Responses include `next_cursor` while another page exists. |
@@ -344,6 +347,32 @@ the replay updates them idempotently instead of deleting them.
 job deletes older snapshots, reports and breakdowns that no surviving snapshot
 still references, then vacuums the affected tables. It logs the row counts it
 removed.
+
+`reserve_reports` is partitioned by the UTC month of `posted_at`, so a month of
+reports that expired as a whole is dropped rather than deleted row by row, and a
+date-bounded query reads only the months it covers.
+
+### Backups
+
+Set `BACKUP_S3_BUCKET` (and `BACKUP_S3_ENDPOINT` for anything but AWS S3) to
+back the database up every `BACKUP_INTERVAL`. The same can be done by hand:
+
+```bash
+go run ./cmd/plimsoll-indexer backup          # take one now
+go run ./cmd/plimsoll-indexer backup -list    # list what is stored
+go run ./cmd/plimsoll-indexer restore         # newest backup into an empty database
+```
+
+See [Backups](docs/runbook.md#backups) in the runbook for restoring over
+existing data and across versions.
+
+### Metrics of one-off commands
+
+`backfill`, `backfill-event-type`, `reindex`, `replay`, `migrate`, `verify`,
+`backup` and `restore` end before Prometheus could scrape them. With
+`PUSHGATEWAY_URL` set, each pushes its outcome to a
+[Pushgateway](https://github.com/prometheus/pushgateway) when it finishes; see
+[Metrics of one-off commands](docs/runbook.md#metrics-of-one-off-commands).
 
 ## Quick start
 

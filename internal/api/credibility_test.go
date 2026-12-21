@@ -1,12 +1,17 @@
 package api
 
 import (
-	"math/big"
+	"log/slog"
+	"io"
+	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
-
+	"math/big"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
 )
+
 
 func TestCredibilityWeightsEndpoint(t *testing.T) {
 	name := "Acme"
@@ -66,5 +71,37 @@ func TestCredibilityWeightsRejectsAndEmpties(t *testing.T) {
 	body := get(t, srv, "/v1/assets/"+sac+"/credibility-weights", http.StatusOK)
 	if list, ok := body["reporters"].([]any); !ok || len(list) != 0 || body["total_stake"] != "0" {
 		t.Errorf("an asset with no reporters = %+v, want an empty array and a zero total", body)
+	}
+}
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func TestHandleReporterAssets(t *testing.T) {
+	db := &mockStore{
+		reporterAssetsFunc: func(ctx context.Context, address string) ([]string, error) {
+			if address == "GVALID" {
+				return []string{"CCAS1", "CCAS2"}, nil
+			}
+			return []string{}, nil
+		},
+	}
+	s := &Server{db: db, log: testLogger()}
+	router := s.routes()
+
+	req := httptest.NewRequest("GET", "/v1/reporters/GVALID/assets", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+
+	var assets []string
+	if err := json.Unmarshal(rec.Body.Bytes(), &assets); err != nil {
+		t.Fatalf("decode json: %v", err)
+	}
+	if len(assets) != 2 || assets[0] != "CCAS1" || assets[1] != "CCAS2" {
+		t.Fatalf("assets = %v, want [CCAS1, CCAS2]", assets)
 	}
 }

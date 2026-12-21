@@ -1,6 +1,52 @@
 package store
 
 import (
+	"time"
+)
+
+type ReporterAssetRecord struct {
+	SAC            string    `json:"sac"`
+	Issuer         string    `json:"issuer"`
+	Code           string    `json:"code"`
+	Tier           uint32    `json:"tier"`
+	ReportCount    int       `json:"report_count"`
+	LastReportAsOf time.Time `json:"last_report_as_of"`
+}
+
+// ReporterAssets returns all assets covered by a specific reporter, along with
+// their strongest report tier, report count, and last report timestamp.
+func (s *Store) ReporterAssets(ctx context.Context, address string) ([]ReporterAssetRecord, error) {
+	defer measureQuery("reporter_assets")()
+	rows, err := s.pool.Query(ctx, `
+		SELECT a.sac, a.issuer, a.code, rr.tier, rr.reports, rr.as_of
+		FROM (
+		    SELECT sac, MAX(tier) AS tier, COUNT(*) AS reports, MAX(as_of) AS as_of
+		    FROM reserve_reports
+		    WHERE reporter = $1
+		    GROUP BY sac
+		) rr
+		JOIN assets a ON a.sac = rr.sac
+		WHERE a.deleted_at IS NULL
+		ORDER BY rr.as_of DESC, rr.sac`, address)
+	if err != nil {
+		return nil, fmt.Errorf("query reporter assets: %w", err)
+	}
+	defer rows.Close()
+	var out []ReporterAssetRecord
+	for rows.Next() {
+		var r ReporterAssetRecord
+		var tier int16
+		if err := rows.Scan(&r.SAC, &r.Issuer, &r.Code, &tier, &r.ReportCount, &r.LastReportAsOf); err != nil {
+			return nil, fmt.Errorf("scan reporter asset: %w", err)
+		}
+		r.Tier = uint32(tier)
+		r.LastReportAsOf = r.LastReportAsOf.UTC()
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+import (
 	"context"
 	"fmt"
 	"math/big"

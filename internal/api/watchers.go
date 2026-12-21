@@ -3,12 +3,22 @@ package api
 import (
 	"encoding/json"
 	"net/http"
-	"github.com/go-chi/chi/v5"
+	"strings"
 )
 
 // HandleListAssetWatchers lists watchers subscribed to an asset.
 func (s *Server) HandleListAssetWatchers(w http.ResponseWriter, r *http.Request) {
-	sac := chi.URLParam(r, "sac")
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	var sac string
+	for i, p := range parts {
+		if p == "assets" && i+1 < len(parts) {
+			sac = parts[i+1]
+			break
+		}
+	}
+	if sac == "" && len(parts) >= 3 {
+		sac = parts[2]
+	}
 	watchers, err := s.db.GetWatchersForAsset(r.Context(), sac)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

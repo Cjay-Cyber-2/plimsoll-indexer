@@ -220,8 +220,6 @@ func TestDecodeAssetUnfrozen(t *testing.T) {
 	}
 }
 
-func ptr(v xdr.ScVal) *xdr.ScVal { return &v }
-
 func deref(s *string) string {
 	if s == nil {
 		return ""

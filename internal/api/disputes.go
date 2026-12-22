@@ -48,7 +48,7 @@ func (s *Server) disputes(w http.ResponseWriter, r *http.Request) {
 	}
 	list, err := s.Store.ListDisputes(r.Context(), f, limit+1, offset)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	body := map[string]any{}

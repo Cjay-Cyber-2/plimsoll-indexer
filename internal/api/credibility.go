@@ -41,7 +41,7 @@ func (s *Server) credibilityWeights(w http.ResponseWriter, r *http.Request) {
 	}
 	stakes, err := s.Store.AssetReporterStakes(r.Context(), sac, minTier)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	total, weights := coverage.CredibilityWeights(stakes)

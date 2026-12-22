@@ -74,12 +74,34 @@ type Ingester struct {
 	// still kept in raw_events, so a wider filter can be applied later with
 	// replay.
 	Events soroban.EventFilter
+	// BatchSize is the maximum number of events requested per getEvents page.
+	// Zero uses the default of 200. Raising it trades larger transactions for
+	// fewer RPC round trips.
+	BatchSize int
 
 	// mu guards the fields below: contract streams are ingested concurrently.
 	mu sync.Mutex
 	// currentRPC indexes the endpoint in RPCs that answered last.
 	currentRPC  int
 	reportTimes []time.Time
+}
+
+// pageLimit returns the configured event page size, falling back to the
+// default when BatchSize is unset.
+func (in *Ingester) pageLimit() int {
+	if in.BatchSize > 0 {
+		return in.BatchSize
+	}
+	return pageLimit
+}
+
+// batchSizeOrDefault returns n when positive, otherwise the default event page
+// size.
+func batchSizeOrDefault(n int) int {
+	if n > 0 {
+		return n
+	}
+	return pageLimit
 }
 
 // Run pulls every available page once. Call it on a ticker.
@@ -204,13 +226,14 @@ func (in *Ingester) runStream(ctx context.Context, cursorName string, contractID
 		}
 	}
 	recovered := false
+	limit := in.pageLimit()
 	for {
 		req := protocol.GetEventsRequest{
 			Filters: []protocol.EventFilter{{
 				EventType:   protocol.EventTypeSet{protocol.EventTypeContract: nil},
 				ContractIDs: contractIDs,
 			}},
-			Pagination: &protocol.PaginationOptions{Limit: pageLimit},
+			Pagination: &protocol.PaginationOptions{Limit: uint(limit)},
 		}
 		if cursor != "" {
 			c, err := protocol.ParseCursor(cursor)
@@ -274,7 +297,7 @@ func (in *Ingester) runStream(ctx context.Context, cursorName string, contractID
 			in.Log.Info("ingested events", "stream", cursorName, "count", len(decoded), "latest_ledger", resp.LatestLedger)
 		}
 		cursor = resp.Cursor
-		if len(resp.Events) < pageLimit {
+		if len(resp.Events) < limit {
 			return nil
 		}
 	}
@@ -336,13 +359,14 @@ func (in *Ingester) RunReporters(ctx context.Context) (spanErr error) {
 	}
 	cursor := progress.Cursor
 	recovered := false
+	limit := in.pageLimit()
 	for {
 		req := protocol.GetEventsRequest{
 			Filters: []protocol.EventFilter{{
 				EventType:   protocol.EventTypeSet{protocol.EventTypeContract: nil},
 				ContractIDs: []string{in.RegistryID},
 			}},
-			Pagination: &protocol.PaginationOptions{Limit: pageLimit},
+			Pagination: &protocol.PaginationOptions{Limit: uint(limit)},
 		}
 		if cursor != "" {
 			c, err := protocol.ParseCursor(cursor)
@@ -380,7 +404,7 @@ func (in *Ingester) RunReporters(ctx context.Context) (spanErr error) {
 			in.Log.Info("indexed reporter events", "count", len(events), "latest_ledger", resp.LatestLedger)
 		}
 		cursor = resp.Cursor
-		if len(resp.Events) < pageLimit {
+		if len(resp.Events) < limit {
 			return nil
 		}
 	}

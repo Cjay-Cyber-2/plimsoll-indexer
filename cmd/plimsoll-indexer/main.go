@@ -121,7 +121,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		log.Info("secrets loaded", "provider", cfg.SecretsProvider)
 	}
 
-	db, err := store.OpenWithPassword(ctx, cfg.DatabaseURL, cfg.DatabasePassword)
+	db, err := store.OpenWithConfig(ctx, cfg.DatabaseURL, cfg.DatabasePassword, storeTimeouts(cfg))
 	if err != nil {
 		return err
 	}
@@ -226,6 +226,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		Workers:                cfg.IngestWorkers,
 		ReporterStaleThreshold: cfg.ReporterStaleThreshold,
 		Events:                 cfg.EventFilter,
+		BatchSize:              cfg.IngestBatchSize,
 		Log:                    ingestLog,
 	}
 	if observations != nil {
@@ -251,6 +252,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		RegistryID:  cfg.ReporterRegistryID,
 		StartLedger: cfg.StartLedger,
 		Events:      cfg.EventFilter,
+		BatchSize:   cfg.IngestBatchSize,
 		Log:         reportersLog,
 	}
 	if err := reporterIngester.RunReporters(ctx); err != nil {
@@ -472,6 +474,16 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		return err
 	}
 	return nil
+}
+
+func storeTimeouts(cfg config.Config) store.QueryTimeouts {
+	return store.QueryTimeouts{
+		Default:   cfg.DBQueryTimeout,
+		Read:      cfg.DBReadTimeout,
+		Write:     cfg.DBWriteTimeout,
+		Migration: cfg.DBMigrationTimeout,
+		Ping:      cfg.DBPingTimeout,
+	}
 }
 
 func shutdownRemaining(deadlineUnixNano int64, fallback time.Duration) time.Duration {

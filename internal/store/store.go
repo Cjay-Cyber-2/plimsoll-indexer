@@ -38,7 +38,8 @@ const MaxWebhooksPerKey = 10
 var ErrWebhookLimit = errors.New("webhook endpoint limit reached")
 
 type Store struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	timeouts QueryTimeouts
 
 	// Publisher receives events newly written by ApplyEvents, after the
 	// transaction that stored them commits, so live API streams see data that
@@ -123,7 +124,14 @@ func Open(ctx context.Context, url string) (*Store, error) {
 // when it is non-empty. It is how a database password fetched from a secrets
 // backend is used without writing it into DATABASE_URL.
 func OpenWithPassword(ctx context.Context, url, password string) (*Store, error) {
-	cfg, err := poolConfig(url, password)
+	return OpenWithConfig(ctx, url, password, DefaultQueryTimeouts())
+}
+
+// OpenWithConfig is OpenWithPassword with per-query-type timeouts. A zero
+// field in timeouts falls back to DefaultQueryTimeouts.
+func OpenWithConfig(ctx context.Context, url, password string, timeouts QueryTimeouts) (*Store, error) {
+	timeouts = timeouts.normalized()
+	cfg, err := poolConfigWithTimeouts(url, password, timeouts)
 	if err != nil {
 		return nil, err
 	}
@@ -131,20 +139,30 @@ func OpenWithPassword(ctx context.Context, url, password string) (*Store, error)
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
 	}
-	if err := pool.Ping(ctx); err != nil {
+	pingCtx, cancelPing := context.WithTimeout(ctx, timeouts.Ping)
+	if err := pool.Ping(pingCtx); err != nil {
+		cancelPing()
 		pool.Close()
 		return nil, fmt.Errorf("ping: %w", err)
 	}
-	if err := migrate(ctx, pool, migrationsFS()); err != nil {
+	cancelPing()
+	migrateCtx, cancelMigrate := context.WithTimeout(withQueryType(ctx, queryTypeMigration), timeouts.Migration)
+	if err := migrate(migrateCtx, pool, migrationsFS()); err != nil {
+		cancelMigrate()
 		pool.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
-	return &Store{pool: pool}, nil
+	cancelMigrate()
+	return &Store{pool: pool, timeouts: timeouts}, nil
 }
 
 // poolConfig parses DATABASE_URL and applies the secrets-backend password, if
 // any, before the pool connects.
 func poolConfig(url, password string) (*pgxpool.Config, error) {
+	return poolConfigWithTimeouts(url, password, DefaultQueryTimeouts())
+}
+
+func poolConfigWithTimeouts(url, password string, timeouts QueryTimeouts) (*pgxpool.Config, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("parse database url: %w", err)
@@ -154,6 +172,7 @@ func poolConfig(url, password string) (*pgxpool.Config, error) {
 	}
 	// Timestamps leave the API in UTC regardless of the server's zone.
 	cfg.ConnConfig.RuntimeParams["timezone"] = "UTC"
+	cfg.ConnConfig.Tracer = queryTimeoutTracer{timeouts: timeouts.normalized()}
 	return cfg, nil
 }
 
@@ -171,6 +190,12 @@ func (s *Store) Close() { s.pool.Close() }
 
 func (s *Store) Ping(ctx context.Context) error {
 	defer measureQuery("ping")()
+	timeout := s.timeouts.Ping
+	if timeout <= 0 {
+		timeout = DefaultQueryTimeouts().Ping
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	return s.pool.Ping(ctx)
 }
 

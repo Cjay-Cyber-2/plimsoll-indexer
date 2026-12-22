@@ -62,7 +62,7 @@ documented below and prints a table of variable, expected type, current value
 | `WEBHOOK_ENCRYPTION_KEY` | empty | Base64-encoded 32-byte key (`openssl rand -base64 32`) for TOML subscription secrets; keep stable to preserve webhook delivery. |
 | `WEBHOOK_SIGNING_SECRET` | empty | HMAC-SHA256 key for coverage alert deliveries; needs `WEBHOOK_ADMIN_TOKEN`. |
 | `PORT` | `8080` | |
-| `CORS_ORIGINS` | `*` | Comma separated. |
+| `CORS_ORIGINS` | `*` | Comma-separated allowed browser origins (`scheme://host[:port]`), or `*` for any origin. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. Logs are JSON on stdout. |
 | `GO_ENV` | empty | `production` disables the local `.env.local` overlay. Set it on every deployed instance. |
 | `LOG_LEVEL_API` | `LOG_LEVEL` | Log level override for the HTTP API server. Reloaded on `SIGHUP`. |
@@ -72,6 +72,12 @@ documented below and prints a table of variable, expected type, current value
 | `REPORTER_INTERVAL` | `5s` | How often registry reporter events are polled on their own cursor, so a registration reaches `/v1/reporters` within about one ledger. |
 | `INGEST_EVENT_TYPES` | empty (all) | Comma-separated event types to index. The rest stay in `raw_events` only; see "Indexing only some event types" in the README. |
 | `HTTP_KEEPALIVE_TIMEOUT` | `90s` | How long an idle HTTP/2 connection to Horizon or Soroban RPC is kept open for reuse. |
+| `INGEST_BATCH_SIZE` | `200` | Maximum events requested per `getEvents` page. Raise for throughput or lower for smaller transactions. |
+| `DB_QUERY_TIMEOUT` | `30s` | Default Postgres query timeout when the read and write timeouts are unset. |
+| `DB_READ_TIMEOUT` | `DB_QUERY_TIMEOUT` | Timeout for read queries (`SELECT`, `SHOW`, `EXPLAIN`). |
+| `DB_WRITE_TIMEOUT` | `DB_QUERY_TIMEOUT` | Timeout for write statements (`INSERT`, `UPDATE`, `DELETE`, `REFRESH` and DDL). |
+| `DB_MIGRATION_TIMEOUT` | `5m` | Timeout for schema migrations at startup. |
+| `DB_PING_TIMEOUT` | `5s` | Timeout for database connection pings. |
 
 Intervals use Go duration syntax (`10s`, `15m`, `6h`).
 

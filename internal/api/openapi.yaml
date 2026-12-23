@@ -13,6 +13,49 @@ servers:
     description: Local development API
 security: []
 paths:
+  /livez:
+    get:
+      summary: Process liveness probe
+      description: >
+        Confirms the HTTP process is running. It does not check dependencies, so a
+        database outage does not cause an orchestrator to restart the process.
+      operationId: livenessProbe
+      responses:
+        '200':
+          description: Process is running
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "ok"
+                required: [status]
+  /readyz:
+    get:
+      summary: Service readiness probe
+      description: >
+        Confirms the service can use its database. The check is bounded to 2 seconds.
+      operationId: readinessProbe
+      responses:
+        '200':
+          description: Service can accept requests
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "ok"
+                required: [status]
+        '503':
+          description: Database is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /healthz:
     get:
       summary: Health check and indexer sync status
@@ -315,6 +358,57 @@ paths:
                   - assets
         '400':
           description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/assets/batch:
+    post:
+      summary: Get several assets in one request
+      description: >
+        Returns the same document as GET /v1/assets/{sac} for each listed address, in
+        request order. Addresses that are not listed are returned in not_listed
+        instead of failing the request, and repeated addresses are answered once.
+      operationId: batchGetAssets
+      parameters:
+        - name: min_tier
+          in: query
+          required: false
+          description: Minimum tier level (1=transcribed, 2=issuer_signed, 3=auditor_signed)
+          schema:
+            type: integer
+            enum: [1, 2, 3]
+            default: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              minItems: 1
+              maxItems: 50
+              items:
+                type: string
+                pattern: '^C[A-Z2-7]{55}$'
+      responses:
+        '200':
+          description: The listed assets, and the addresses that are not listed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  assets:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Asset'
+                  not_listed:
+                    type: array
+                    items:
+                      type: string
+                required: [assets, not_listed]
+        '400':
+          description: Invalid min_tier, or an empty, oversized or invalid request body
           content:
             application/json:
               schema:
@@ -893,6 +987,30 @@ paths:
           $ref: '#/components/responses/InvalidRequest'
         '404':
           $ref: '#/components/responses/AssetNotFound'
+  /v1/assets/{sac}/bond:
+    get:
+      summary: Get known reporter bonds behind an asset's reserve reports
+      description: >
+        Lists indexed reporter stakes for reporters who have posted on this asset at
+        min_tier or stronger. Bond values are in stroops. total_known_bond_stroops
+        excludes reporters whose stake is unknown; their count is reported separately.
+        This is tracked stake, not a per-asset minimum requirement: the reporter
+        registry's minimum stake setting is global.
+      operationId: getAssetBond
+      parameters:
+        - $ref: '#/components/parameters/SAC'
+        - $ref: '#/components/parameters/MinTier'
+      responses:
+        '200':
+          description: Known reporter bonds associated with the asset
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssetBond'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '404':
+          $ref: '#/components/responses/AssetNotFound'
   /v1/assets/{sac}/vault:
     get:
       summary: Get indexed vault metadata for an asset
@@ -1286,6 +1404,27 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /v1/governance/votes:
+    get:
+      summary: List active on-chain governance votes
+      description: >
+        Active upgrade proposals on Plimsoll contracts. Pending contract upgrades are
+        the governance actions the contracts expose today. Each vote is derived from
+        upgrade_proposed events and is active until upgrade_executed,
+        upgrade_cancelled or a later proposal supersedes it. ready and
+        ledgers_remaining are measured against latest_ledger.
+      operationId: listGovernanceVotes
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Active governance votes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GovernanceVotes'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
   /v1/admin/time-locked-actions:
     get:
       summary: List time-locked admin actions on the Plimsoll contracts
@@ -1323,6 +1462,72 @@ paths:
                 $ref: '#/components/schemas/TimeLockedActions'
         '400':
           $ref: '#/components/responses/InvalidRequest'
+  /v1/admin/reporter/{address}/suspend:
+    post:
+      summary: Temporarily suspend a reporter in the indexer API
+      description: >
+        Requires Authorization: Bearer <WEBHOOK_ADMIN_TOKEN>. The suspension is
+        local administrative metadata and does not revoke the reporter on chain or
+        change contract-derived coverage. It expires automatically at suspended_until.
+      operationId: suspendReporter
+      security:
+        - WebhookAdminAuth: []
+      parameters:
+        - name: address
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^G[A-Z2-7]{55}$'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                suspended_until:
+                  type: string
+                  format: date-time
+                  description: Future RFC3339 timestamp when the local suspension expires.
+              required: [suspended_until]
+      responses:
+        '200':
+          description: Reporter suspension recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  address:
+                    type: string
+                  status:
+                    type: string
+                    enum: [suspended]
+                  suspended_until:
+                    type: string
+                    format: date-time
+                required: [address, status, suspended_until]
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '401':
+          description: Missing or invalid admin token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No active reporter at this address
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Reporter suspension is not configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /v1/contracts/{contract}/versions:
     get:
       summary: List the code a Plimsoll contract has run
@@ -1382,6 +1587,39 @@ paths:
             text/event-stream:
               schema:
                 type: string
+        '503':
+          description: Streaming is not configured, or the subscriber cap is reached
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/assets/{sac}/stream:
+    get:
+      summary: Stream ingested contract events for an asset
+      operationId: streamAssetEvents
+      description: |
+        Emits asset_listed, supply_posted and reserve_posted frames for this asset
+        as they commit during ingestion. Frames use the same event payloads as
+        GET /v1/events and support Last-Event-ID replay.
+      parameters:
+        - $ref: '#/components/parameters/SAC'
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: Event id to resume after; the last id the client received.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Server-sent event stream containing this asset's events
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '404':
+          $ref: '#/components/responses/AssetNotFound'
         '503':
           description: Streaming is not configured, or the subscriber cap is reached
           content:
@@ -1878,6 +2116,41 @@ components:
                 type: string
             required: [sac, report_as_of, disputer, hold_until_ledger, opened_ledger, opened_at, tx_hash]
       required: [address, locked, unlock_ledger, as_of_ledger, disputes]
+    AssetBond:
+      type: object
+      properties:
+        sac:
+          type: string
+        min_tier:
+          type: string
+          enum: [transcribed, issuer_signed, auditor_signed]
+        total_known_bond_stroops:
+          type: string
+          description: Sum of known reporter stakes, represented as an integer string.
+        unknown_bond_reporters:
+          type: integer
+          description: Reporters whose tracked stake is not known to the indexer.
+        reporters:
+          type: array
+          items:
+            type: object
+            properties:
+              reporter:
+                type: string
+              name:
+                type: [string, "null"]
+              bond_stroops:
+                type: [string, "null"]
+              tier:
+                type: string
+                enum: [transcribed, issuer_signed, auditor_signed]
+              report_count:
+                type: integer
+              last_report_as_of:
+                type: string
+                format: date-time
+            required: [reporter, name, bond_stroops, tier, report_count, last_report_as_of]
+      required: [sac, min_tier, total_known_bond_stroops, unknown_bond_reporters, reporters]
     ReporterAnchor:
       type: [object, "null"]
       description: >
@@ -2344,6 +2617,45 @@ components:
           type: string
           format: date-time
       required: [reporters, tiers, report_count, hhi_bps, top_reporter, top_reporter_bps, last_event_id, computed_ledger, computed_at]
+    GovernanceVotes:
+      type: object
+      properties:
+        latest_ledger:
+          type: integer
+          description: The latest ledger the indexer has scanned.
+        votes:
+          type: array
+          items:
+            $ref: '#/components/schemas/GovernanceVote'
+      required: [latest_ledger, votes]
+    GovernanceVote:
+      type: object
+      properties:
+        id:
+          type: string
+        contract:
+          type: string
+        contract_name:
+          type: [string, "null"]
+        action:
+          type: string
+          enum: [upgrade]
+        wasm_hash:
+          type: string
+        proposed_ledger:
+          type: integer
+        proposed_at:
+          type: string
+          format: date-time
+        proposed_tx_hash:
+          type: string
+        executable_at_ledger:
+          type: integer
+        ready:
+          type: boolean
+        ledgers_remaining:
+          type: integer
+      required: [id, contract, contract_name, action, wasm_hash, proposed_ledger, proposed_at, proposed_tx_hash, executable_at_ledger, ready, ledgers_remaining]
     TimeLockedActions:
       type: object
       properties:
@@ -2706,6 +3018,12 @@ components:
           type: boolean
           description: False once the registry has revoked the reporter.
           example: true
+        suspended_until:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: Local administrative suspension expiry; does not change on-chain state or coverage.
         tier:
           type:
           - string
@@ -2750,6 +3068,7 @@ components:
       - contact_hash
       - updated_at
       - active
+      - suspended_until
       - tier
       - asset_count
       - report_count

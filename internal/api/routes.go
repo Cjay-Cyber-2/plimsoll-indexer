@@ -27,6 +27,57 @@ func routes() []route {
 	return []route{
 		{
 			Method:  "GET",
+			Pattern: "/livez",
+			Handle:  (*Server).liveness,
+			Doc: `
+summary: Process liveness probe
+description: >
+  Confirms the HTTP process is running. It does not check dependencies, so a
+  database outage does not cause an orchestrator to restart the process.
+operationId: livenessProbe
+responses:
+  '200':
+    description: Process is running
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            status:
+              type: string
+              example: "ok"
+          required: [status]`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/readyz",
+			Handle:  (*Server).readiness,
+			Doc: `
+summary: Service readiness probe
+description: >
+  Confirms the service can use its database. The check is bounded to 2 seconds.
+operationId: readinessProbe
+responses:
+  '200':
+    description: Service can accept requests
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            status:
+              type: string
+              example: "ok"
+          required: [status]
+  '503':
+    description: Database is unavailable
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/healthz",
 			Handle:  (*Server).health,
 			Doc: `
@@ -366,6 +417,61 @@ responses:
             - assets
   '400':
     description: Invalid query parameter
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "POST",
+			Pattern: "/v1/assets/batch",
+			Handle:  (*Server).batchAssets,
+			Doc: `
+summary: Get several assets in one request
+description: >
+  Returns the same document as GET /v1/assets/{sac} for each listed address, in
+  request order. Addresses that are not listed are returned in not_listed
+  instead of failing the request, and repeated addresses are answered once.
+operationId: batchGetAssets
+parameters:
+  - name: min_tier
+    in: query
+    required: false
+    description: Minimum tier level (1=transcribed, 2=issuer_signed, 3=auditor_signed)
+    schema:
+      type: integer
+      enum: [1, 2, 3]
+      default: 1
+requestBody:
+  required: true
+  content:
+    application/json:
+      schema:
+        type: array
+        minItems: 1
+        maxItems: 50
+        items:
+          type: string
+          pattern: '^C[A-Z2-7]{55}$'
+responses:
+  '200':
+    description: The listed assets, and the addresses that are not listed
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            assets:
+              type: array
+              items:
+                $ref: '#/components/schemas/Asset'
+            not_listed:
+              type: array
+              items:
+                type: string
+          required: [assets, not_listed]
+  '400':
+    description: Invalid min_tier, or an empty, oversized or invalid request body
     content:
       application/json:
         schema:
@@ -1001,6 +1107,34 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/bond",
+			Handle:  (*Server).assetBond,
+			Doc: `
+summary: Get known reporter bonds behind an asset's reserve reports
+description: >
+  Lists indexed reporter stakes for reporters who have posted on this asset at
+  min_tier or stronger. Bond values are in stroops. total_known_bond_stroops
+  excludes reporters whose stake is unknown; their count is reported separately.
+  This is tracked stake, not a per-asset minimum requirement: the reporter
+  registry's minimum stake setting is global.
+operationId: getAssetBond
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - $ref: '#/components/parameters/MinTier'
+responses:
+  '200':
+    description: Known reporter bonds associated with the asset
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/AssetBond'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    $ref: '#/components/responses/AssetNotFound'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/assets/{sac}/vault",
 			Handle:  (*Server).getAssetVault,
 			Doc: `
@@ -1434,6 +1568,31 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/governance/votes",
+			Handle:  (*Server).governanceVotes,
+			Doc: `
+summary: List active on-chain governance votes
+description: >
+  Active upgrade proposals on Plimsoll contracts. Pending contract upgrades are
+  the governance actions the contracts expose today. Each vote is derived from
+  upgrade_proposed events and is active until upgrade_executed,
+  upgrade_cancelled or a later proposal supersedes it. ready and
+  ledgers_remaining are measured against latest_ledger.
+operationId: listGovernanceVotes
+parameters:
+  - $ref: '#/components/parameters/Limit'
+responses:
+  '200':
+    description: Active governance votes
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/GovernanceVotes'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/admin/time-locked-actions",
 			Handle:  (*Server).timeLockedActions,
 			Doc: `
@@ -1472,6 +1631,76 @@ responses:
           $ref: '#/components/schemas/TimeLockedActions'
   '400':
     $ref: '#/components/responses/InvalidRequest'`,
+		},
+		{
+			Method:  "POST",
+			Pattern: "/v1/admin/reporter/{address}/suspend",
+			Handle:  (*Server).suspendReporter,
+			Doc: `
+summary: Temporarily suspend a reporter in the indexer API
+description: >
+  Requires Authorization: Bearer <WEBHOOK_ADMIN_TOKEN>. The suspension is
+  local administrative metadata and does not revoke the reporter on chain or
+  change contract-derived coverage. It expires automatically at suspended_until.
+operationId: suspendReporter
+security:
+  - WebhookAdminAuth: []
+parameters:
+  - name: address
+    in: path
+    required: true
+    schema:
+      type: string
+      pattern: '^G[A-Z2-7]{55}$'
+requestBody:
+  required: true
+  content:
+    application/json:
+      schema:
+        type: object
+        properties:
+          suspended_until:
+            type: string
+            format: date-time
+            description: Future RFC3339 timestamp when the local suspension expires.
+        required: [suspended_until]
+responses:
+  '200':
+    description: Reporter suspension recorded
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            address:
+              type: string
+            status:
+              type: string
+              enum: [suspended]
+            suspended_until:
+              type: string
+              format: date-time
+          required: [address, status, suspended_until]
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '401':
+    description: Missing or invalid admin token
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '404':
+    description: No active reporter at this address
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '503':
+    description: Reporter suspension is not configured
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
 		},
 		{
 			Method:  "GET",
@@ -1539,6 +1768,43 @@ responses:
       text/event-stream:
         schema:
           type: string
+  '503':
+    description: Streaming is not configured, or the subscriber cap is reached
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/stream",
+			Handle:  (*Server).assetEvents,
+			Doc: `
+summary: Stream ingested contract events for an asset
+operationId: streamAssetEvents
+description: |
+  Emits asset_listed, supply_posted and reserve_posted frames for this asset
+  as they commit during ingestion. Frames use the same event payloads as
+  GET /v1/events and support Last-Event-ID replay.
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - name: Last-Event-ID
+    in: header
+    required: false
+    description: Event id to resume after; the last id the client received.
+    schema:
+      type: string
+responses:
+  '200':
+    description: Server-sent event stream containing this asset's events
+    content:
+      text/event-stream:
+        schema:
+          type: string
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    $ref: '#/components/responses/AssetNotFound'
   '503':
     description: Streaming is not configured, or the subscriber cap is reached
     content:

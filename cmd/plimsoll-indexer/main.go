@@ -34,8 +34,10 @@ import (
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/stellartoml"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/telemetry"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/webhook"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/worker"
+	"go.opentelemetry.io/otel"
 )
 
 func main() {
@@ -87,6 +89,22 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	jobs := &jobGroup{}
+
+	if telemetry.TracesConfigured() {
+		traceProvider, err := telemetry.NewTraceProvider(ctx)
+		if err != nil {
+			return fmt.Errorf("configure OpenTelemetry tracing: %w", err)
+		}
+		otel.SetTracerProvider(traceProvider)
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+			defer cancel()
+			if err := traceProvider.Shutdown(shutdownCtx); err != nil {
+				log.Error("shut down OpenTelemetry tracing", "err", err)
+			}
+		}()
+		log.Info("OpenTelemetry tracing enabled")
+	}
 
 	stopReload := watchLogLevelReload(ctx, loggers, config.LoadLogLevels)
 	defer stopReload()
@@ -150,6 +168,25 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		observations = metrics.New()
 		log.Info("Prometheus metrics enabled", "path", "/metrics")
 	}
+	if observations != nil && metrics.OTLPConfigured() {
+		otlpExporter, err := metrics.NewOTLPExporter(ctx)
+		if err != nil {
+			return fmt.Errorf("configure OpenTelemetry metrics: %w", err)
+		}
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+			defer cancel()
+			if err := otlpExporter.Shutdown(shutdownCtx); err != nil {
+				log.Error("shut down OpenTelemetry metrics", "err", err)
+			}
+		}()
+		otelLog := log.With("job", "otel-metrics")
+		otelLog.Info("OpenTelemetry metrics export enabled")
+		jobs.startEvery(ctx, "otel-metrics", time.Minute, otelLog,
+			func(ctx context.Context) error { return otlpExporter.Export(ctx, observations) })
+	} else if metrics.OTLPConfigured() {
+		log.Warn("OTLP endpoint is set but METRICS_ENABLED is false; metrics export is disabled")
+	}
 	// The gauges the API always serves at /metrics. The drift monitor fills
 	// them from the workers below.
 	gauges := metrics.NewRegistry()
@@ -184,12 +221,19 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		RPCs:                   rpcClients,
 		RPCURLs:                cfg.RPCURLs,
 		Store:                  db,
+		SupplyDropDispatcher:   webhookDispatcher,
 		ContractIDs:            []string{cfg.CoverageLedgerID, cfg.ReporterRegistryID},
 		StartLedger:            cfg.StartLedger,
 		Workers:                cfg.IngestWorkers,
 		ReporterStaleThreshold: cfg.ReporterStaleThreshold,
 		Events:                 cfg.EventFilter,
 		Log:                    ingestLog,
+	}
+	if cfg.SlackWebhookURL != "" || cfg.DiscordWebhookURL != "" {
+		ingester.SupplyDropNotifier = &worker.CoverageDropNotifier{
+			SlackURL:   cfg.SlackWebhookURL,
+			DiscordURL: cfg.DiscordWebhookURL,
+		}
 	}
 	if observations != nil {
 		ingester.Metrics = observations
@@ -237,6 +281,25 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		reconcileLog.Error("initial reconcile failed", "err", err)
 	}
 	jobs.startEvery(ctx, "reconcile", cfg.ReconcileInterval, reconcileLog, reconciler.Run)
+
+	gapLog := loggers.worker.With("job", "coverage-gap")
+	coverageGapMonitor := &worker.CoverageGapMonitor{
+		Store:     db,
+		RPC:       rpc,
+		Threshold: cfg.CoverageGapLedgers,
+		Log:       gapLog,
+	}
+	if cfg.SlackWebhookURL != "" || cfg.DiscordWebhookURL != "" {
+		coverageGapMonitor.Notifier = &worker.CoverageDropNotifier{
+			SlackURL:   cfg.SlackWebhookURL,
+			DiscordURL: cfg.DiscordWebhookURL,
+		}
+	}
+	gapLog.Info("coverage gap detection enabled", "threshold_ledgers", cfg.CoverageGapLedgers)
+	if err := coverageGapMonitor.Run(ctx); err != nil {
+		gapLog.Error("initial coverage gap check failed", "err", err)
+	}
+	jobs.startEvery(ctx, "coverage-gap", cfg.IngestInterval, gapLog, coverageGapMonitor.Run)
 
 	// Records which code each contract runs, so stored events carry the
 	// version that emitted them (#283). Reads the chain only for a contract
@@ -365,7 +428,8 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 
 	var graphqlHandler http.Handler
 	if cfg.GraphQLEnabled {
-		graphqlHandler = graphql.NewHandler(db, cfg.IsProduction())
+		graphqlHandler = graphql.NewHandlerWithEvents(db, cfg.IsProduction(), hub,
+			loggers.api.With("component", "graphql"), cfg.CORSOrigins)
 		log.Info("graphql enabled", "introspection", !cfg.IsProduction())
 	} else {
 		log.Info("graphql disabled (ENABLE_GRAPHQL not set)")
@@ -398,6 +462,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		WebhookCodec:         webhookCodec,
 		CoverageWebhooks:     db,
 		WebhookSigningSecret: cfg.WebhookSigningSecret,
+		ReporterSuspensions:  db,
 		Changelog:            changes,
 		Events:               hub,
 		// Closing ctx ends live streams so shutdown does not wait on them.

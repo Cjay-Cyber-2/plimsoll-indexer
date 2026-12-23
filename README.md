@@ -21,8 +21,11 @@ One Go binary with five jobs and an HTTP API:
 | **Event ingester** | Reads `asset_listed`, `supply_posted`, `reserve_posted`, `reporter_set`, `reporter_metadata_updated` and `reporter_revoked` from Soroban RPC into Postgres, keeping history past RPC's ~7-day retention. Asset succession (`asset_aliased`), tags (`asset_tags_updated`) and freezes (`asset_frozen`, `asset_unfrozen`) are kept as each asset's current state. |
 | **Reporter watcher** | Reads `reporter_set` and `reporter_revoked` from the registry contract on its own cursor every `REPORTER_INTERVAL` (5s, about one ledger), so a new registration appears at `/v1/reporters` immediately instead of waiting for the next ingest or reconcile pass. |
 | **State reconciler** | Reads each listed asset's `get_supply` and `get_report` back from the coverage ledger and reporter profile data from the reporter registry, storing anything newer than ingestion has. RPC serves only about seven days of events, so a longer ingestion gap cannot be repaired from events; the contracts always hold the latest figure. Recovered rows are marked `"source": "chain"` and carry no `tx_hash`. Reading is simulation, so it needs no key and runs even on an instance that cannot sign. |
+| **Storage compression** | Supply snapshots store exact signed deltas with a full checkpoint every 100 snapshots; store/API reads reconstruct the original integer amounts. Raw events retain every event ID and metadata while consecutive identical XDR payloads share one stored payload, preserving replay behavior. |
 | **stellar.toml sync** | Resolves each issuer's `home_domain`, reads its SEP-1 `stellar.toml`, and stores the matching `[[CURRENCIES]]` entry, including `attestation_of_reserve`. Successful fetches are SHA-256 tracked per issuer; changes are logged and can be delivered to registered webhooks. The linked attestation document is downloaded under the same size, time and SSRF limits as reserve documents, hashed, and kept as version history; the asset response exposes `toml.attestation_hash`, `toml.attestation_first_seen_at` and `toml.attestation_changed_at`. |
 | **Coverage alerts** | Posts a signed alert to each registered integrator URL when an asset's coverage falls below the registration's `min_bps`, selecting reports of at least `min_tier`. One alert per crossing, re-armed when coverage recovers; failed deliveries are retried with exponential backoff, at most 5 attempts in total. |
+| **Supply anomaly detection** | Logs and optionally sends Slack/Discord and registered-webhook alerts when a new supply snapshot drops by more than `SUPPLY_DROP_THRESHOLD` (default 10%). The percentage comparison uses exact integer arithmetic. |
+| **Coverage gap monitor** | Checks the latest reserve report against the current ledger and alerts once per gap crossing when an asset has gone `COVERAGE_GAP_LEDGERS` ledgers without a live report (default 100). Slack and Discord receive alerts when configured; gaps are always logged. |
 | **Event ingester** | Reads `asset_listed`, `supply_posted`, `reserve_posted`, `reporter_set` and `reporter_revoked` from Soroban RPC into Postgres, keeping history past RPC's ~7-day retention. |
 | **State reconciler** | Reads each listed asset's `get_supply` and `get_report` back from the coverage ledger and stores anything newer than ingestion has. RPC serves only about seven days of events, so a longer ingestion gap cannot be repaired from events; the contracts always hold the latest figure. Recovered rows are marked `"source": "chain"` and carry no `tx_hash`. Reading is simulation, so it needs no key and runs even on an instance that cannot sign. |
 | **stellar.toml sync** | Resolves each issuer's `home_domain`, reads its SEP-1 `stellar.toml`, and stores the matching `[[CURRENCIES]]` entry, including `attestation_of_reserve`. |
@@ -177,6 +180,8 @@ progress logs to estimate the full range.
 
 | Method and path | Returns |
 | --- | --- |
+| `GET /livez` | Kubernetes liveness probe; confirms the process is running without checking dependencies |
+| `GET /readyz` | Kubernetes readiness probe; returns `503` when Postgres is unavailable |
 | `GET /healthz` | `{status, ingested_to_ledger, last_event_ledger, last_event_at, last_event_age_seconds}` |
 | `GET /healthz/db` | Whether Postgres answers, how long it took (`latency_ms`) and the connection `pool`. Independent of ingest progress; `503 db_unavailable` after 2 seconds without an answer |
 | `GET /metrics` | Prometheus gauges: `plimsoll_rpc_last_seen_ledger` per RPC endpoint and `plimsoll_rpc_ledger_drift_ledgers`, the spread between them |
@@ -186,6 +191,8 @@ progress logs to estimate the full range.
 | `HEAD /v1/assets/{sac}` | Status only, no response body: `200` if the asset is listed, `404` if not |
 | `GET /v1/assets/{sac}/supply?limit=100` | Supply snapshot history. Each row carries `source`: `event` for a figure decoded from a contract event, with the `tx_hash` that produced it, or `chain` for one recovered from contract state after an ingestion gap, where `tx_hash` is empty. `protocol_version` is the semver the event was written under, `null` until the deployed contracts send one. |
 | `GET /v1/assets/{sac}/reports?limit=100` | Reserve report history, with the same `source` and `protocol_version` |
+| `POST /v1/assets/batch?min_tier=1` | The `GET /v1/assets/{sac}` document for each asset in a JSON array of 1 to 50 SAC addresses, in request order. Addresses that are not listed come back in `not_listed`; repeated ones are answered once |
+| `POST /v1/assets/batch-covered` | Only the coverage of each asset in a JSON array of 1 to 50 SAC addresses, in request order |
 | `GET /v1/assets/{sac}/coverage/now` | The `bps`, `tier`, `as_of` and `reporter` of the live report `coverage()` selects, without the asset document. `404` when no live report exists |
 | `GET /v1/assets/{sac}/coverage?from=&to=&interval=1h&min_tier=1` | Coverage time series. Each point uses the latest supply snapshot and the best report posted at or before it, selected and rounded by the same rules as `coverage()` on-chain. `from` and `to` are RFC 3339 timestamps (default: the last 24 hours); `interval` runs from `5m` to `7d`; a request returns at most 1,000 points. |
 | `GET /v1/assets/{sac}/credibility-weights?min_tier=1` | Each registered reporter behind the asset's reserve reports, with the stake the registry tracks for them and their share of the total in basis points. `stake` and `weight_bps` are `null` when the stake is not known, for example on a registry deployed before stakes existed. Informational: `coverage()` is not weighted by stake |
@@ -197,6 +204,8 @@ progress logs to estimate the full range.
 | `GET /v1/assets/{sac}/proof?min_tier=1` | The merkle root of reserve evidence (`proof_hash`) on the asset's most recent report that carries one, with that report. `404 proof_not_found` when there is none, which is every asset until the contracts accept a proof |
 | `GET /v1/issuers?limit=50&covered=true&cursor=<opaque>` | Issuers derived from the listed assets, most assets first, each with its assets and their live coverage. `covered=true` keeps only issuers whose assets all carry a live figure at 100% or more (default limit 50, maximum 200). |
 | `GET /v1/admin/time-locked-actions?status=pending&contract=&limit=100` | Admin actions waiting out a ledger delay: today, contract upgrades proposed on the coverage ledger or the reporter registry, from their `upgrade_proposed`, `upgrade_executed` and `upgrade_cancelled` events. Pending by default (`status=executed`, `cancelled`, `superseded` or `all` for the rest), soonest first, with `ready` and `ledgers_remaining` against the latest scanned ledger. Read-only and public: every field is on chain |
+| `GET /v1/governance/votes?limit=100` | Active on-chain upgrade proposals, represented as governance votes. Pending proposals are soonest executable first, with `ready` and `ledgers_remaining` against the latest scanned ledger. Read-only and public |
+| `POST /v1/admin/reporter/{address}/suspend` | Temporarily annotate an active reporter as suspended in this indexer (admin token required); supply `suspended_until` as a future RFC3339 timestamp. This does not revoke the reporter on chain or change contract-derived coverage. |
 | `GET /v1/contracts/{contract}/versions` | The code a Plimsoll contract has run, oldest first: one epoch per `upgrade_executed` event, plus the live code read from the contract instance, each with its wasm hash and the contract's `version()` where it exports one. Every stored event carries the wasm hash and version of the epoch it falls in, or `null` when it predates every epoch the indexer knows |
 | `GET /v1/changelog` | Breaking API changes per released version, newest first |
 | `GET /v1/breakdowns/{hash}` | Exact bytes of a supply breakdown that backs an on-chain snapshot |
@@ -205,10 +214,14 @@ progress logs to estimate the full range.
 | `DELETE /v1/coverage-webhooks/{id}` | Remove a registration and its delivery log (admin token required) |
 | `GET /v1/breakdowns/{hash}` | Exact bytes of a supply breakdown |
 | `GET /v1/events` | `text/event-stream` of `asset_listed`, `supply_posted` and `reserve_posted`, for clients that would otherwise poll |
-| `POST /graphql` | Optional GraphQL endpoint. Off unless `ENABLE_GRAPHQL=true`; introspection is disabled when `ENVIRONMENT=production`. |
+| `POST /graphql`, WebSocket `/graphql` | Optional GraphQL endpoint. Off unless `ENABLE_GRAPHQL=true`; introspection is disabled when `ENVIRONMENT=production`. |
 | `POST /v1/webhooks`, `GET /v1/webhooks`, `DELETE /v1/webhooks/{id}` | Manage authenticated issuer TOML change subscriptions |
 | `GET /v1/webhooks/{id}/dlq`, `POST /v1/webhooks/{id}/dlq/{delivery_id}/retry` | Inspect and retry failed webhook deliveries |
 | `GET /v1/webhooks/{id}/dlq?limit=100` | Failed webhook deliveries with the latency of each attempt |
+
+Supply posting is skipped when Horizon reports an unauthorized balance for an
+asset; this is a conservative signal that issuer authorization has been
+withdrawn.
 
 Every `4xx` and `5xx` response has the same body:
 `{"code":"asset_not_listed","message":"…"}`, with an optional `details` object.
@@ -227,8 +240,19 @@ that file is malformed.
 ### Prometheus metrics
 
 Set `METRICS_ENABLED=true` to expose `GET /metrics`; it is not registered when
-disabled. The endpoint is unauthenticated, so restrict access at the network
-or reverse-proxy layer when needed.
+disabled. To export the same Prometheus metrics over OTLP/HTTP as well, set
+`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`); the
+exporter reads standard OpenTelemetry resource and header environment variables.
+Prometheus scraping remains available. The endpoint is unauthenticated, so
+restrict access at the network or reverse-proxy layer when needed.
+
+### OpenTelemetry worker traces
+
+Set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (or the shared
+`OTEL_EXPORTER_OTLP_ENDPOINT`) to export ingest, reporter-ingest, and supply
+poster run spans over OTLP/HTTP. The exporter also reads the standard
+OpenTelemetry headers and resource environment variables. Tracing is disabled
+when no endpoint is configured and does not require `METRICS_ENABLED`.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
@@ -290,7 +314,8 @@ The payload carries `event` (`coverage_dropped`), `webhook_id`, `sac`,
 `supply_posted_at`, `report_as_of` and `sent_at`; amounts are decimal strings
 and timestamps are UTC. Deliveries are logged in `coverage_webhook_deliveries` and
 retried with exponential backoff (30s, 1m, 2m, 4m) until they succeed or five
-attempts have been made.
+attempts have been made. Each webhook receives its alerts in the order they were
+raised: later ones wait while an earlier one is being retried.
 ### Live events
 
 `GET /v1/events` streams ingested events as server-sent events, so a dashboard
@@ -343,6 +368,12 @@ curl localhost:8080/graphql \
 `assets(minTier: 3)` filters coverage by tier, and `coverage(minTier: ...)` on
 an individual asset overrides it. Introspection is available in development
 but disabled when `ENVIRONMENT=production`.
+
+Clients can subscribe over WebSocket using the `graphql-transport-ws`
+subprotocol. `coverageUpdated(sac: "...", minTier: 1)` sends the current
+coverage snapshot first, then an update after each ingested supply snapshot or
+reserve report for that asset. Configure `CORS_ORIGINS` to include browser
+origins that should be allowed to connect.
 
 ### Reindexing from a ledger
 
@@ -472,7 +503,8 @@ still posted; set it to `false` to silence the warning.
 `STELLAR_RPC_URL` is required there. `standalone` points at a local
 [stellar/quickstart](https://github.com/stellar/quickstart) on `localhost:8000`.
 
-Running it in production? See the [operations runbook](docs/runbook.md).
+Running it in production? See the [operations runbook](docs/runbook.md), and the
+[performance tuning guide](docs/performance.md) for high-throughput deployments.
 
 ## Docker
 

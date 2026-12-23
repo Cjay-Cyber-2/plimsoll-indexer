@@ -1,15 +1,16 @@
 package store
 
 import (
+	"sync"
+	"sort"
+	"strconv"
+	"math/big"
 	"context"
 	"errors"
 	"fmt"
-"math/big"
-	"sort"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -18,12 +19,6 @@ import (
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"golang.org/x/crypto/bcrypt"
-	"math/big"
-	"sort"
-	"strconv"
-	"strings"
-	"sync"
-	"time"
 )
 
 

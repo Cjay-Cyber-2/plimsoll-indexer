@@ -1,29 +1,36 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
-	"strings"
 )
 
 // HandleListAssetWatchers lists watchers subscribed to an asset.
-func (s *Server) HandleListAssetWatchers(w http.ResponseWriter, r *http.Request) {
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	var sac string
-	for i, p := range parts {
-		if p == "assets" && i+1 < len(parts) {
-			sac = parts[i+1]
-			break
+func (s *Server) assetWatchers(w http.ResponseWriter, r *http.Request) {
+	sac, ok := parseSAC(w, r)
+	if !ok {
+		return
 		}
-	}
-	if sac == "" && len(parts) >= 3 {
-		sac = parts[2]
-	}
-	watchers, err := s.Store.GetAssetWatchers(r.Context(), sac, 100, 0)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	limit, offset, ok := parseLimit(w, r), 0, true
+	if !ok {
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(watchers)
+	if !s.requireAsset(w, r, sac) {
+		return
+	}
+	watchers, err := s.Store.GetAssetWatchers(r.Context(), sac, limit, offset)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	resp := map[string]any{
+		"watchers": watchers,
+	}
+	if len(watchers) == limit {
+		resp["next_offset"] = offset + len(watchers)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) HandleListAssetWatchers(w http.ResponseWriter, r *http.Request) {
+	s.assetWatchers(w, r)
 }

@@ -17,6 +17,7 @@ import (
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
 )
@@ -104,7 +105,7 @@ func supplyPostedPage(t *testing.T) []protocol.EventInfo {
 }
 
 func TestDecodePageKeepsEventsWithoutSuccessFlag(t *testing.T) {
-	raw, decoded, err := decodePage(supplyPostedPage(t))
+	raw, decoded, err := decodePage(supplyPostedPage(t), soroban.EventFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +129,7 @@ func TestDecodePageKeepsEventsWithoutSuccessFlag(t *testing.T) {
 func TestDecodePageKeepsUntrackedEventsRaw(t *testing.T) {
 	page := supplyPostedPage(t)
 	page[0].TopicXDR[0] = b64(t, symVal(t, "admin_transferred"))
-	raw, decoded, err := decodePage(page)
+	raw, decoded, err := decodePage(page, soroban.EventFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,6 +217,10 @@ func (f *fakeStore) ApplyEvents(_ context.Context, name, cursor string, ledger u
 	return nil
 }
 
+func (f *fakeStore) TryIngestStreamLock(context.Context, string) (func(), bool, error) {
+	return func() {}, true, nil
+}
+
 func (f *fakeStore) ApplyReplayEvents(_ context.Context, events []any) (store.ReplaySummary, error) {
 	f.replayed = append(f.replayed, events)
 	return store.SummarizeReplay(events), nil
@@ -224,6 +229,10 @@ func (f *fakeStore) ApplyReplayEvents(_ context.Context, events []any) (store.Re
 func (f *fakeStore) LatestReporterReports(context.Context) ([]store.ReporterLatestReport, error) {
 	f.reportChecks++
 	return f.reports, f.reportErr
+}
+
+func (f *fakeStore) SupplyHistory(context.Context, string, int) ([]coverage.Supply, error) {
+	return nil, nil
 }
 
 func newIngester(rpc *fakeRPC, db *fakeStore) *Ingester {
@@ -402,6 +411,10 @@ func (s *eventTrackingStore) Progress(context.Context, string) (store.Progress, 
 	return store.Progress{}, nil
 }
 
+func (s *eventTrackingStore) TryIngestStreamLock(context.Context, string) (func(), bool, error) {
+	return func() {}, true, nil
+}
+
 func (s *eventTrackingStore) ApplyEvents(_ context.Context, name, _ string, _ uint32, raw []soroban.RawEvent, events []any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -418,6 +431,10 @@ func (s *eventTrackingStore) ApplyEvents(_ context.Context, name, _ string, _ ui
 }
 
 func (s *eventTrackingStore) LatestReporterReports(context.Context) ([]store.ReporterLatestReport, error) {
+	return nil, nil
+}
+
+func (s *eventTrackingStore) SupplyHistory(context.Context, string, int) ([]coverage.Supply, error) {
 	return nil, nil
 }
 
@@ -647,5 +664,20 @@ func TestFailoverGetLatestLedger(t *testing.T) {
 	}
 	if !warnFound {
 		t.Error("expected failover to be logged at WARN level")
+	}
+}
+
+// A filtered event is kept raw, so a wider filter can be applied with replay.
+func TestDecodePageFilterKeepsRawEvents(t *testing.T) {
+	filter, err := soroban.ParseEventFilter("asset_listed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, decoded, err := decodePage(supplyPostedPage(t), filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 1 || len(decoded) != 0 {
+		t.Fatalf("raw = %d, decoded = %d; want 1 and 0", len(raw), len(decoded))
 	}
 }

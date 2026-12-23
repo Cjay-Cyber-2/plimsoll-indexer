@@ -30,6 +30,9 @@ tick; it does not stop the process. The process exits non-zero if the
 environment fails validation, the database cannot be opened, or the HTTP server
 fails.
 
+For deployments with many assets or heavy traffic, see the
+[performance tuning guide](performance.md).
+
 ## Configuration
 
 Required: `DATABASE_URL`, `COVERAGE_LEDGER_ID`, `REPORTER_REGISTRY_ID`. Before
@@ -46,6 +49,7 @@ documented below and prints a table of variable, expected type, current value
 | `HORIZON_URL` | preset | |
 | `STELLAR_NETWORK_PASSPHRASE` | preset | Must match the network, or signed posts are rejected. |
 | `HORIZON_CHECK_URL` | empty | Second, independently operated Horizon. Empty disables the cross-check. |
+| `BOND_CONTRACT_ID` | empty | Contract that emits coverage bond events. Set it to index bond deposits and forfeitures; look for `coverage bond indexing enabled` at startup. |
 | `START_LEDGER` | `0` | First ledger to ingest. `0` or a ledger in the future means "latest"; older than RPC retention is clamped. |
 | `SUPPLY_POSTER_SECRET` | empty | Empty runs read-only. Never log or share it. Ignored when `SUPPLY_POSTER_SECRET_NAME` is set. |
 | `SECRETS_PROVIDER` | `env` | `env`, `ssm` (AWS Systems Manager Parameter Store) or `gcp` (GCP Secret Manager). |
@@ -70,6 +74,7 @@ documented below and prints a table of variable, expected type, current value
 | `LOG_LEVEL_INGEST` | `LOG_LEVEL` | Log level override for the event ingester (`ingest`). Reloaded on `SIGHUP`. |
 | `KEEP_AWAKE_URL` | derived | `none` disables; otherwise `$RENDER_EXTERNAL_URL/healthz` on Render. |
 | `REPORTER_INTERVAL` | `5s` | How often registry reporter events are polled on their own cursor, so a registration reaches `/v1/reporters` within about one ledger. |
+| `INGEST_EVENT_TYPES` | empty (all) | Comma-separated event types to index. The rest stay in `raw_events` only; see "Indexing only some event types" in the README. |
 | `HTTP_KEEPALIVE_TIMEOUT` | `90s` | How long an idle HTTP/2 connection to Horizon or Soroban RPC is kept open for reuse. |
 | `BACKUP_S3_BUCKET` | empty | Bucket for database backups. Empty disables them. |
 | `BACKUP_S3_ENDPOINT` | empty | URL of an S3-compatible service (MinIO, R2, B2). Empty means AWS S3. |
@@ -127,7 +132,10 @@ Containers: `docker compose up --build` (Postgres on host port 54329, indexer on
 Pending schema migrations (`internal/store/migrations/`) are applied on start,
 under an advisory lock, so deploying a new version needs no separate migration
 step and several instances can start at once. `schema_migrations` records the
-version each database is at. Stop with `SIGINT` or `SIGTERM`: HTTP requests and
+version each database is at. To see what a new version will change first, run its
+binary with `migrate -dry-run`: it prints the pending migrations and their SQL
+in a read-only transaction. It does not run them, so it cannot tell whether one
+would fail on the data or how long it would take. Stop with `SIGINT` or `SIGTERM`: HTTP requests and
 jobs in flight get up to `SHUTDOWN_TIMEOUT` (30s) to end. A supply post in
 flight is cancelled rather than finished, so on an instance that posts follow
 [Drain and restart the supply poster](runbook-poster-drain.md).
@@ -154,6 +162,21 @@ schema is `ErrorResponse` in `internal/api/openapi.yaml`.
   instead. The keep-alive workflow fails when it exceeds 28800 (8 hours), which
   is the repost interval plus slack. `last_event_age_seconds` is absent until
   the first event is stored.
+
+`GET /healthz/db` checks only the Postgres connection, so it tells a database
+problem from an ingest problem:
+
+```json
+{"status":"ok","latency_ms":0.412,
+ "pool":{"max_connections":8,"open_connections":3,"in_use_connections":1,"idle_connections":2}}
+```
+
+It answers `503 db_unavailable` when the query fails or takes over 2 seconds,
+with `latency_ms` and `pool` under `details`; the cause is in the logs.
+`in_use_connections` equal to `max_connections` means the pool is exhausted.
+
+With `INGEST_EVENT_TYPES` set, `last_event_age_seconds` on `/healthz` counts
+only the selected types.
 
 Other checks:
 
@@ -247,6 +270,20 @@ posting enabled` with the poster address. An invalid seed stops startup with
 **Rotate the poster key.** Register the new account as `SupplyPoster`, set the
 new secret, [drain and restart](runbook-poster-drain.md), confirm a post
 succeeds, then revoke the old reporter.
+
+**Rebuild a materialized view.** Ingestion refreshes `latest_coverage` after
+every batch. If rows were changed outside ingestion (a manual fix, a restore),
+rebuild it without waiting for the next batch:
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $WEBHOOK_ADMIN_TOKEN" \
+  "$API/v1/admin/materialized-views/latest_coverage/refresh?concurrently=true"
+```
+
+`concurrently=true` keeps the view readable during the rebuild. `GET
+/v1/admin/materialized-views` lists the views and the last manual rebuild of
+each; every rebuild is recorded in `materialized_view_refreshes`. A second
+request for the same view while one runs answers `409`.
 
 **Ingestion stalled** (`last_event_age_seconds` high):
 

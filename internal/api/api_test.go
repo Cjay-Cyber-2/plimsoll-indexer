@@ -12,15 +12,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stellar/go-stellar-sdk/strkey"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/buildinfo"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/events"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/graphql"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
@@ -51,24 +55,28 @@ func contractAddress(t *testing.T, tag byte) string {
 func unlistedSAC(t *testing.T) string { return contractAddress(t, 0x01) }
 
 type fake struct {
-	assets        []coverage.Asset
-	supply        map[string]*coverage.Supply
-	reports       map[string]map[uint32]coverage.Report
-	supplySeries  map[string][]coverage.Supply
-	reportSeries  map[string][]coverage.Report
-	bodies        map[string][]byte
-	progress      map[string]store.Progress
-	attestation   map[string]store.Attestation
-	disputes      map[string][]coverage.Dispute
-	vaults        map[string]coverage.Vault
-	tomlSnapshots map[string]coverage.IssuerTomlSnapshot
-	audit         []store.AuditEvent
-	stakes        map[string][]coverage.ReporterStake
-	tierReports   map[string][]coverage.ReporterTierReports
-	diversity     map[string]*coverage.Diversity
-	timeLocked    []store.TimeLockedAction
-	codeEpochs    map[string][]store.CodeEpoch
-	stats         store.Stats
+	assets             []coverage.Asset
+	supply             map[string]*coverage.Supply
+	reports            map[string]map[uint32]coverage.Report
+	supplySeries       map[string][]coverage.Supply
+	reportSeries       map[string][]coverage.Report
+	bodies             map[string][]byte
+	progress           map[string]store.Progress
+	attestation        map[string]store.Attestation
+	disputes           map[string][]coverage.Dispute
+	allDisputes        []coverage.Dispute
+	disputeQuery       store.DisputeFilter
+	vaults             map[string]coverage.Vault
+	tomlSnapshots      map[string]coverage.IssuerTomlSnapshot
+	audit              []store.AuditEvent
+	stakes             map[string][]coverage.ReporterStake
+	tierReports        map[string][]coverage.ReporterTierReports
+	diversity          map[string]*coverage.Diversity
+	timeLocked         []store.TimeLockedAction
+	codeEpochs         map[string][]store.CodeEpoch
+	reporterReports    map[string][]store.ReporterReportRow
+	reporterReportsErr error
+	stats              store.Stats
 	// reporterList replaces the default reporter when set.
 	reporterList []coverage.Reporter
 	// stored is what EventsSince replays, as if it had been ingested.
@@ -125,8 +133,83 @@ func (f *fake) AssetReporterStakes(_ context.Context, s string, minTier uint32) 
 }
 func (f *fake) Ping(context.Context) error { return nil }
 
-func (f *fake) DBHealth(context.Context) (store.DBHealth, error) {
-	return store.DBHealth{Latency: 1500 * time.Microsecond, OpenConnections: 4, IdleConnections: 3}, nil
+type unavailableStore struct{ *fake }
+
+func (unavailableStore) Ping(context.Context) error { return errors.New("database unavailable") }
+
+func TestKubernetesProbes(t *testing.T) {
+	s := &Server{Store: &fake{}, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	h := s.Handler()
+
+	live := httptest.NewRecorder()
+	h.ServeHTTP(live, httptest.NewRequest(http.MethodGet, "/livez", nil))
+	if live.Code != http.StatusOK {
+		t.Fatalf("/livez status = %d, want 200", live.Code)
+	}
+
+	ready := httptest.NewRecorder()
+	h.ServeHTTP(ready, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if ready.Code != http.StatusOK {
+		t.Fatalf("/readyz status = %d, want 200", ready.Code)
+	}
+
+	s.Store = unavailableStore{fake: &fake{}}
+	live = httptest.NewRecorder()
+	h.ServeHTTP(live, httptest.NewRequest(http.MethodGet, "/livez", nil))
+	if live.Code != http.StatusOK {
+		t.Fatalf("/livez during database outage status = %d, want 200", live.Code)
+	}
+
+	ready = httptest.NewRecorder()
+	h.ServeHTTP(ready, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if ready.Code != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz during database outage status = %d, want 503", ready.Code)
+	}
+}
+
+func TestGraphQLWebSocketPassesThroughHTTPMiddleware(t *testing.T) {
+	hub := events.NewHub(2)
+	store := &fake{}
+	serverAPI := &Server{
+		Store:   store,
+		CORS:    []string{"*"},
+		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Events:  hub,
+		GraphQL: graphql.NewHandlerWithEvents(store, false, hub, nil, []string{"*"}),
+	}
+	server := httptest.NewServer(serverAPI.Handler())
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, handshake, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/graphql", &websocket.DialOptions{
+		Subprotocols: []string{"graphql-transport-ws"},
+	})
+	if handshake != nil && handshake.Body != nil {
+		defer handshake.Body.Close()
+	}
+	if err != nil {
+		var body []byte
+		if handshake != nil && handshake.Body != nil {
+			body, _ = io.ReadAll(handshake.Body)
+		}
+		t.Fatalf("dial websocket: %v (response: %v, body: %s)", err, handshake, body)
+	}
+	defer conn.CloseNow()
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"connection_init"}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, body, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response map[string]any
+	if err := json.Unmarshal(body, &response); err != nil {
+		t.Fatalf("decode connection acknowledgement %q: %v", body, err)
+	}
+	if response["type"] != "connection_ack" {
+		t.Fatalf("connection response = %v, want connection_ack", response)
+	}
 }
 
 func (f *fake) ListAssets(context.Context) ([]coverage.Asset, error) {
@@ -156,6 +239,16 @@ func (f *fake) GetAsset(_ context.Context, s string) (coverage.Asset, error) {
 		}
 	}
 	return coverage.Asset{}, store.ErrNotFound
+}
+
+func (f *fake) GetAssets(_ context.Context, sacs []string) ([]coverage.Asset, error) {
+	var out []coverage.Asset
+	for _, a := range f.assets {
+		if slices.Contains(sacs, a.SAC) {
+			out = append(out, a)
+		}
+	}
+	return out, nil
 }
 
 func (f *fake) LatestSupplies(_ context.Context, sacs []string) (map[string]*coverage.Supply, error) {
@@ -272,6 +365,11 @@ func (f *fake) Disputes(_ context.Context, s, status string, _, offset int) ([]c
 		return nil, nil
 	}
 	return filtered[offset:], nil
+}
+
+func (f *fake) ListDisputes(_ context.Context, q store.DisputeFilter, limit, offset int) ([]coverage.Dispute, error) {
+	f.disputeQuery = q
+	return f.allDisputes[min(offset, len(f.allDisputes)):min(offset+limit, len(f.allDisputes))], nil
 }
 
 func TestReporterListFiltersSortsAndPages(t *testing.T) {
@@ -397,6 +495,10 @@ func (f *fake) LatestIssuerToml(_ context.Context, issuer string) (coverage.Issu
 		return snap, nil
 	}
 	return coverage.IssuerTomlSnapshot{}, store.ErrNotFound
+}
+
+func (f *fake) ReporterReports(_ context.Context, address string) ([]store.ReporterReportRow, error) {
+	return f.reporterReports[address], f.reporterReportsErr
 }
 
 type webhookManagerFake struct {
@@ -1697,8 +1799,8 @@ func TestOpenAPISpec(t *testing.T) {
 		!strings.Contains(string(body), "CoverageNow:") {
 		t.Error("expected the spec to document the current coverage endpoint and its schema")
 	}
-	if strings.Count(string(body), "X-Total-Count:") != 2 {
-		t.Error("expected the spec to document X-Total-Count on both history endpoints")
+	if strings.Count(string(body), "X-Total-Count:") != 3 {
+		t.Error("expected the spec to document X-Total-Count on both history endpoints and the banned-reporters endpoint")
 	}
 }
 
@@ -2465,6 +2567,42 @@ func serverWithCORS(origins ...string) *httptest.Server {
 		Now:   func() time.Time { return now },
 	}
 	return httptest.NewServer(s.Handler())
+}
+
+func TestReporterDiversity(t *testing.T) {
+	f := newFake()
+	f.diversity = map[string]*coverage.Diversity{
+		sac: {
+			Reporters: 2, Tiers: 2, Reports: 3, HHIBps: 5555,
+			TopReporter: "GA", TopReporterBps: 6666,
+			LastEventID: "0001", ComputedLedger: 42, ComputedAt: now,
+		},
+	}
+	srv := serverFor(f)
+	defer srv.Close()
+
+	body := get(t, srv, "/v1/assets/"+sac+"/reporters/diversity", 200)
+	if body["sac"] != sac || body["reporters"].(float64) != 2 || body["tiers"].(float64) != 2 ||
+		body["report_count"].(float64) != 3 || body["hhi_bps"].(float64) != 5555 ||
+		body["top_reporter"] != "GA" || body["top_reporter_bps"].(float64) != 6666 {
+		t.Fatalf("diversity = %+v", body)
+	}
+	if body["computed_at"] != now.UTC().Format(time.RFC3339) {
+		t.Errorf("computed_at = %v, want UTC timestamp", body["computed_at"])
+	}
+
+	// A listed asset with no reports has an empty reporter set.
+	empty := newFake()
+	srvEmpty := serverFor(empty)
+	defer srvEmpty.Close()
+	zero := get(t, srvEmpty, "/v1/assets/"+sac+"/reporters/diversity", 200)
+	if zero["reporters"].(float64) != 0 || zero["report_count"].(float64) != 0 ||
+		zero["hhi_bps"].(float64) != 0 || zero["top_reporter"] != "" {
+		t.Fatalf("empty diversity = %+v, want zero metrics", zero)
+	}
+
+	get(t, srv, "/v1/assets/not-a-sac/reporters/diversity", 400)
+	get(t, srv, "/v1/assets/"+unlistedSAC(t)+"/reporters/diversity", 404)
 }
 
 // corsRequest performs a request and returns its status and headers. The body

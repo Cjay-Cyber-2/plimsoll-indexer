@@ -19,6 +19,7 @@ import (
 	"github.com/stellar/go-stellar-sdk/strkey"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/secrets"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 )
 
 const (
@@ -69,7 +70,13 @@ type Config struct {
 	// MaxRPCDriftLedgers is how far the RPC endpoints may differ before the
 	// drift monitor logs a warning.
 	MaxRPCDriftLedgers uint32
-	HorizonURL         string
+	// HTTP API rate limiting. PerIP and PerKey are requests allowed per
+	// Window; zero disables that bucket. Enabled defaults to true.
+	RateLimitEnabled bool
+	RateLimitPerIP   int
+	RateLimitPerKey  int
+	RateLimitWindow  time.Duration
+	HorizonURL       string
 	// HorizonCheckURL is a second, independent Horizon the poster compares the
 	// supply against before signing it on chain. One Horizon is one point of
 	// trust for the only figure this indexer asserts itself. Empty disables the
@@ -99,10 +106,11 @@ type Config struct {
 	WebhookSigningSecret string
 	WebhookInterval      time.Duration
 	// SlackWebhookURL and DiscordWebhookURL receive coverage drop alerts.
-	SlackWebhookURL   string
-	DiscordWebhookURL string
-	IngestInterval    time.Duration
-	PostInterval      time.Duration
+	SlackWebhookURL    string
+	DiscordWebhookURL  string
+	CoverageGapLedgers uint32
+	IngestInterval     time.Duration
+	PostInterval       time.Duration
 	// ReconcileInterval is how often contract state is read back to repair
 	// what event ingestion missed. Each pass is a handful of simulations per
 	// asset, so it can be infrequent.
@@ -134,6 +142,10 @@ type Config struct {
 	// registration reaches /v1/reporters within about one ledger (roughly 5s)
 	// instead of waiting for the next reconcile pass.
 	ReporterInterval time.Duration
+
+	// EventFilter selects the event types ingestion indexes. Its zero value is
+	// all of them.
+	EventFilter soroban.EventFilter
 
 	// HTTPKeepAlive is how long an idle connection to Horizon or Soroban RPC
 	// is kept open for reuse. Both are called several times a tick, so
@@ -369,6 +381,15 @@ func Validate() (Config, Report) {
 
 	c.loadRPCEndpoints(&rep, preset)
 
+	gapLedgersValue := envOr("COVERAGE_GAP_LEDGERS", "100")
+	i = rep.add("COVERAGE_GAP_LEDGERS", "positive uint32", gapLedgersValue, false, false)
+	gapLedgers, err := strconv.ParseUint(gapLedgersValue, 10, 32)
+	if err != nil || gapLedgers == 0 {
+		rep.fail(i, fmt.Errorf("COVERAGE_GAP_LEDGERS %q must be a positive uint32", gapLedgersValue))
+	} else {
+		c.CoverageGapLedgers = uint32(gapLedgers)
+	}
+
 	i = rep.add("HORIZON_URL", "URL", c.HorizonURL, false, false)
 	if c.HorizonURL == "" {
 		rep.fail(i, errors.New("HORIZON_URL is required"))
@@ -418,6 +439,15 @@ func Validate() (Config, Report) {
 		c.IngestWorkers = workers
 	}
 
+	i = rep.add("INGEST_EVENT_TYPES", "comma-separated event types; empty for all", os.Getenv("INGEST_EVENT_TYPES"), false, false)
+	if c.EventFilter, err = LoadEventFilter(); err != nil {
+		rep.fail(i, err)
+	} else if (c.PosterSecret != "" || c.PosterSecretName != "") && !c.EventFilter.Allows(soroban.EventSupplyPosted) {
+		// The poster skips a supply it can see was posted; blind to its own
+		// posts it would submit a transaction on every tick.
+		rep.fail(i, errors.New("INGEST_EVENT_TYPES must include supply_posted on an instance that posts supply"))
+	}
+
 	i = rep.add("SECRETS_PROVIDER", "enum: env | ssm | gcp", c.SecretsProvider, false, false)
 	switch c.SecretsProvider {
 	case secrets.Env, secrets.SSM, secrets.GCP:
@@ -441,8 +471,7 @@ func Validate() (Config, Report) {
 
 	c.loadWebhooks(&rep)
 	c.loadDurations(&rep)
-	c.loadBackup(&rep)
-	c.loadPushgateway(&rep)
+	c.loadRateLimits(&rep)
 
 	i = rep.add("KEEP_AWAKE_URL", `URL or "none"`, c.KeepAwakeURL, false, false)
 	if c.KeepAwakeURL != "" {
@@ -769,6 +798,73 @@ func (c *Config) loadDurations(rep *Report) {
 	}
 }
 
+// loadRateLimits reads the HTTP API rate-limit settings. Alternate variable
+// names are accepted for compatibility with older deployment configurations;
+// the canonical names are documented in .env.example.
+func (c *Config) loadRateLimits(rep *Report) {
+	enabledValue, enabledName := firstEnv("RATE_LIMIT_ENABLED", "RATE_LIMITING_ENABLED")
+	if enabledValue == "" {
+		enabledValue = "true"
+	}
+	i := rep.add("RATE_LIMIT_ENABLED", "boolean", enabledValue, false, false)
+	if enabled, err := strconv.ParseBool(enabledValue); err != nil {
+		rep.fail(i, fmt.Errorf("%s: %w", enabledName, err))
+	} else {
+		c.RateLimitEnabled = enabled
+	}
+
+	perIPValue, perIPName := firstEnv("RATE_LIMIT_PER_IP", "RATE_LIMIT_IP",
+		"RATE_LIMIT_REQUESTS_PER_IP", "RATE_LIMIT_IP_RPM", "RATE_LIMIT_PER_IP_RPM",
+		"RATE_LIMIT_IP_PER_MINUTE", "RATE_LIMIT_PER_IP_PER_MINUTE", "RATE_LIMIT_MAX_PER_IP")
+	if perIPValue == "" {
+		perIPValue = "120"
+	}
+	i = rep.add("RATE_LIMIT_PER_IP", "non-negative integer; 0 disables", perIPValue, false, false)
+	perIP, err := strconv.Atoi(perIPValue)
+	if err != nil || perIP < 0 {
+		rep.fail(i, fmt.Errorf("%s %q must be a non-negative integer", perIPName, perIPValue))
+	} else {
+		c.RateLimitPerIP = perIP
+	}
+
+	perKeyValue, perKeyName := firstEnv("RATE_LIMIT_PER_KEY", "RATE_LIMIT_KEY",
+		"RATE_LIMIT_REQUESTS_PER_KEY", "RATE_LIMIT_KEY_RPM", "RATE_LIMIT_PER_KEY_RPM",
+		"RATE_LIMIT_KEY_PER_MINUTE", "RATE_LIMIT_PER_KEY_PER_MINUTE", "RATE_LIMIT_MAX_PER_KEY")
+	if perKeyValue == "" {
+		perKeyValue = "600"
+	}
+	i = rep.add("RATE_LIMIT_PER_KEY", "non-negative integer; 0 disables", perKeyValue, false, false)
+	perKey, err := strconv.Atoi(perKeyValue)
+	if err != nil || perKey < 0 {
+		rep.fail(i, fmt.Errorf("%s %q must be a non-negative integer", perKeyName, perKeyValue))
+	} else {
+		c.RateLimitPerKey = perKey
+	}
+
+	windowValue, windowName := firstEnv("RATE_LIMIT_WINDOW", "RATE_LIMIT_PERIOD")
+	if windowValue == "" {
+		windowValue = "1m"
+	}
+	i = rep.add("RATE_LIMIT_WINDOW", "positive duration", windowValue, false, false)
+	window, err := time.ParseDuration(windowValue)
+	if err != nil || window <= 0 {
+		rep.fail(i, fmt.Errorf("%s %q must be a positive duration (e.g. 1m)", windowName, windowValue))
+	} else {
+		c.RateLimitWindow = window
+	}
+}
+
+// firstEnv returns the first non-empty environment variable among names and
+// the name that supplied it (or names[0] when none is set).
+func firstEnv(names ...string) (value, name string) {
+	for _, n := range names {
+		if v := os.Getenv(n); v != "" {
+			return v, n
+		}
+	}
+	return "", names[0]
+}
+
 func parseWebhookAPIKeys(raw, adminToken string) ([]string, error) {
 	seen := map[string]struct{}{adminToken: {}}
 	var keys []string
@@ -784,6 +880,16 @@ func parseWebhookAPIKeys(raw, adminToken string) ([]string, error) {
 		keys = append(keys, key)
 	}
 	return keys, nil
+}
+
+// LoadEventFilter reads INGEST_EVENT_TYPES alone, for commands that need no
+// other configuration.
+func LoadEventFilter() (soroban.EventFilter, error) {
+	f, err := soroban.ParseEventFilter(os.Getenv("INGEST_EVENT_TYPES"))
+	if err != nil {
+		return f, fmt.Errorf("INGEST_EVENT_TYPES: %w", err)
+	}
+	return f, nil
 }
 
 // loadPosterSecret returns the poster secret from SUPPLY_POSTER_SECRET or,

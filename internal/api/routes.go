@@ -27,6 +27,57 @@ func routes() []route {
 	return []route{
 		{
 			Method:  "GET",
+			Pattern: "/livez",
+			Handle:  (*Server).liveness,
+			Doc: `
+summary: Process liveness probe
+description: >
+  Confirms the HTTP process is running. It does not check dependencies, so a
+  database outage does not cause an orchestrator to restart the process.
+operationId: livenessProbe
+responses:
+  '200':
+    description: Process is running
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            status:
+              type: string
+              example: "ok"
+          required: [status]`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/readyz",
+			Handle:  (*Server).readiness,
+			Doc: `
+summary: Service readiness probe
+description: >
+  Confirms the service can use its database. The check is bounded to 2 seconds.
+operationId: readinessProbe
+responses:
+  '200':
+    description: Service can accept requests
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            status:
+              type: string
+              example: "ok"
+          required: [status]
+  '503':
+    description: Database is unavailable
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/healthz",
 			Handle:  (*Server).health,
 			Doc: `
@@ -71,26 +122,43 @@ responses:
 		},
 		{
 			Method:  "GET",
-			Pattern: "/v1/health/db",
-			Handle:  (*Server).dbHealth,
+			Pattern: "/healthz/db",
+			Handle:  (*Server).connectionHealth,
 			Doc: `
-summary: Database health, latency and connection pool
+summary: Database connection health
 description: >
-  Runs a trivial query, bounded to two seconds, and reports how long it took
-  with the state of the connection pool. It is separate from /healthz, which
-  neither runs nor waits for it.
-operationId: getDatabaseHealth
+  Runs a query on a pooled Postgres connection and reports how long it took,
+  with the state of the pool. Independent of ingest progress, which /healthz
+  covers. The check gives up after 2 seconds.
+operationId: databaseHealthCheck
 responses:
   '200':
-    description: The database answered
+    description: Postgres answered
     content:
       application/json:
         schema:
-          $ref: '#/components/schemas/DatabaseHealth'
+          type: object
+          properties:
+            status:
+              type: string
+              example: "ok"
+            latency_ms:
+              type: number
+              description: Duration of the check, including any wait for a free connection.
+              example: 0.412
+            pool:
+              $ref: '#/components/schemas/ConnectionPool'
+          required: [status, latency_ms, pool]
   '503':
     description: >
-      The query failed or timed out. The code is db_unavailable and details
-      holds the same fields as the 200 response, with ok false.
+      Postgres is unreachable or did not answer in time. details carries the
+      same latency_ms and pool.
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '501':
+    description: The configured store cannot check its connection
     content:
       application/json:
         schema:
@@ -349,6 +417,61 @@ responses:
             - assets
   '400':
     description: Invalid query parameter
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "POST",
+			Pattern: "/v1/assets/batch",
+			Handle:  (*Server).batchAssets,
+			Doc: `
+summary: Get several assets in one request
+description: >
+  Returns the same document as GET /v1/assets/{sac} for each listed address, in
+  request order. Addresses that are not listed are returned in not_listed
+  instead of failing the request, and repeated addresses are answered once.
+operationId: batchGetAssets
+parameters:
+  - name: min_tier
+    in: query
+    required: false
+    description: Minimum tier level (1=transcribed, 2=issuer_signed, 3=auditor_signed)
+    schema:
+      type: integer
+      enum: [1, 2, 3]
+      default: 1
+requestBody:
+  required: true
+  content:
+    application/json:
+      schema:
+        type: array
+        minItems: 1
+        maxItems: 50
+        items:
+          type: string
+          pattern: '^C[A-Z2-7]{55}$'
+responses:
+  '200':
+    description: The listed assets, and the addresses that are not listed
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            assets:
+              type: array
+              items:
+                $ref: '#/components/schemas/Asset'
+            not_listed:
+              type: array
+              items:
+                type: string
+          required: [assets, not_listed]
+  '400':
+    description: Invalid min_tier, or an empty, oversized or invalid request body
     content:
       application/json:
         schema:
@@ -770,6 +893,91 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/disputes",
+			Handle:  (*Server).disputes,
+			Doc: `
+summary: List disputes across all assets
+description: >
+  Returns disputes opened against any asset's reserve reports, newest first.
+  Filters combine: a dispute is returned when it matches all of them. A filter
+  that matches nothing returns an empty list.
+operationId: listDisputes
+parameters:
+  - name: status
+    in: query
+    required: false
+    description: Restrict to open or resolved disputes; omit for both
+    schema:
+      type: string
+      enum: [open, resolved]
+  - name: sac
+    in: query
+    required: false
+    description: Restrict to one asset, by its Stellar Asset Contract address
+    schema:
+      type: string
+  - name: reporter
+    in: query
+    required: false
+    description: Restrict to disputes of reports signed by this address
+    schema:
+      type: string
+  - name: disputer
+    in: query
+    required: false
+    description: Restrict to disputes opened by this watcher
+    schema:
+      type: string
+  - name: limit
+    in: query
+    required: false
+    description: Maximum number of disputes to return (1-1000)
+    schema:
+      type: integer
+      minimum: 1
+      maximum: 1000
+      default: 100
+  - name: offset
+    in: query
+    required: false
+    description: Number of disputes to skip
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
+responses:
+  '200':
+    description: Matching disputes
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            disputes:
+              type: array
+              items:
+                allOf:
+                  - type: object
+                    properties:
+                      sac:
+                        type: string
+                        description: Stellar Asset Contract address of the disputed asset.
+                    required: [sac]
+                  - $ref: '#/components/schemas/Dispute'
+            next_offset:
+              type: integer
+              description: Present when another page exists; pass it as offset.
+          required:
+            - disputes
+  '400':
+    description: Invalid status, sac, reporter, disputer, limit or offset
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/assets/{sac}/disputes",
 			Handle:  (*Server).disputeHistory,
 			Doc: `
@@ -870,6 +1078,33 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/reporters/diversity",
+			Handle:  (*Server).reporterDiversity,
+			Doc: `
+summary: Get reporter concentration metrics for an asset
+description: >
+  Returns how concentrated the asset's reserve evidence is: the distinct
+  reporters and tiers behind its reports, the Herfindahl-Hirschman index of
+  report counts in basis points (10000 for a single reporter, 10000/n for n
+  equal reporters), the top reporter and their share, and when the figures
+  were computed. An asset with no reports returns zero counts and figures.
+operationId: getReporterDiversity
+parameters:
+  - $ref: '#/components/parameters/SAC'
+responses:
+  '200':
+    description: Reporter concentration metrics
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ReporterDiversity'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    $ref: '#/components/responses/AssetNotFound'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/assets/{sac}/credibility-weights",
 			Handle:  (*Server).credibilityWeights,
 			Doc: `
@@ -892,6 +1127,34 @@ responses:
       application/json:
         schema:
           $ref: '#/components/schemas/CredibilityWeights'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    $ref: '#/components/responses/AssetNotFound'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/bond",
+			Handle:  (*Server).assetBond,
+			Doc: `
+summary: Get known reporter bonds behind an asset's reserve reports
+description: >
+  Lists indexed reporter stakes for reporters who have posted on this asset at
+  min_tier or stronger. Bond values are in stroops. total_known_bond_stroops
+  excludes reporters whose stake is unknown; their count is reported separately.
+  This is tracked stake, not a per-asset minimum requirement: the reporter
+  registry's minimum stake setting is global.
+operationId: getAssetBond
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - $ref: '#/components/parameters/MinTier'
+responses:
+  '200':
+    description: Known reporter bonds associated with the asset
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/AssetBond'
   '400':
     $ref: '#/components/responses/InvalidRequest'
   '404':
@@ -1229,6 +1492,151 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/reporters/banned",
+			Handle:  (*Server).bannedReporters,
+			Doc: `
+summary: List permanently banned reporter addresses
+description: Newest ban first. X-Total-Count is the number of banned addresses.
+operationId: listBannedReporters
+parameters:
+  - $ref: '#/components/parameters/Limit'
+  - $ref: '#/components/parameters/Offset'
+responses:
+  '200':
+    description: One page of banned reporters
+    headers:
+      X-Total-Count:
+        description: Number of banned addresses
+        schema:
+          type: integer
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            banned_reporters:
+              type: array
+              items:
+                $ref: '#/components/schemas/BannedReporter'
+            next_offset:
+              type: integer
+              description: Offset of the next page; absent on the last page
+          required:
+            - banned_reporters
+  '400':
+    $ref: '#/components/responses/InvalidRequest'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/reporters/{address}/delegation",
+			Handle:  (*Server).reporterDelegation,
+			Doc: `
+summary: Delegation relationships of a reporter address
+description: >-
+  The delegate the address appointed to post on its behalf, the reporters that
+  currently delegate to it, and its appointment history newest first.
+operationId: getReporterDelegation
+parameters:
+  - name: address
+    in: path
+    required: true
+    description: Stellar account (G...) or contract (C...) address
+    schema:
+      type: string
+      pattern: '^[GC][A-Z2-7]{55}$'
+  - $ref: '#/components/parameters/Limit'
+responses:
+  '200':
+    description: Delegation relationships; empty for an address with none
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ReporterDelegation'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/admin/materialized-views",
+			Handle:  (*Server).listMaterializedViews,
+			Doc: `
+summary: List materialized views and their last manual rebuild
+operationId: listMaterializedViews
+security:
+  - WebhookAdminAuth: []
+responses:
+  '200':
+    description: Materialized views in the indexer schema
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            materialized_views:
+              type: array
+              items:
+                $ref: '#/components/schemas/MaterializedView'
+          required:
+            - materialized_views
+  '401':
+    $ref: '#/components/responses/Unauthorized'
+  '503':
+    $ref: '#/components/responses/OpsNotConfigured'`,
+		},
+		{
+			Method:  "POST",
+			Pattern: "/v1/admin/materialized-views/{name}/refresh",
+			Handle:  (*Server).refreshMaterializedView,
+			Doc: `
+summary: Rebuild a materialized view now
+description: >-
+  For operators who changed the rows a view summarises outside ingestion.
+  With concurrently=true the view stays readable during the rebuild; this
+  needs a unique index on the view.
+operationId: refreshMaterializedView
+security:
+  - WebhookAdminAuth: []
+parameters:
+  - name: name
+    in: path
+    required: true
+    schema:
+      type: string
+      example: latest_coverage
+  - name: concurrently
+    in: query
+    required: false
+    schema:
+      type: boolean
+      default: false
+responses:
+  '200':
+    description: The view was rebuilt
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ViewRefresh'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '401':
+    $ref: '#/components/responses/Unauthorized'
+  '404':
+    description: No materialized view with that name
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '409':
+    description: A rebuild of this view is already running
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '503':
+    $ref: '#/components/responses/OpsNotConfigured'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/assets/{sac}/proof",
 			Handle:  (*Server).reserveProof,
 			Doc: `
@@ -1292,6 +1700,103 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/reporters/{address}/contributions",
+			Handle:  (*Server).reporterContributions,
+			Doc: `
+summary: Get per-asset coverage share list for a reporter
+operationId: reporterContributions
+description: >
+  Lists every asset where this reporter has posted a reserve report, along with
+  their per-asset coverage share (bps) and tier. This is useful for
+  credentialing/whitelisting a reporter's coverage across the protocol.
+parameters:
+  - $ref: '#/components/parameters/ReporterAddress'
+  - name: min_tier
+    in: query
+    required: false
+    description: Minimum tier level to include (1=transcribed, 2=issuer_signed, 3=auditor_signed)
+    schema:
+      type: integer
+      enum: [1, 2, 3]
+      default: 1
+  - name: min_bps
+    in: query
+    required: false
+    description: Minimum coverage in basis points to include
+    schema:
+      type: integer
+      minimum: 0
+      maximum: 4294967295
+      default: 0
+  - name: limit
+    in: query
+    required: false
+    description: Maximum number of assets to return (1-1000)
+    schema:
+      type: integer
+      minimum: 1
+      maximum: 1000
+      default: 100
+  - name: offset
+    in: query
+    required: false
+    description: Number of assets to skip
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
+responses:
+  '200':
+    description: Per-asset coverage share list for the reporter
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            contributions:
+              type: array
+              items:
+                type: object
+                properties:
+                  sac:
+                    type: string
+                    description: Asset contract address
+                  code:
+                    type: string
+                    description: Asset code
+                  issuer:
+                    type: string
+                    description: Asset issuer address
+                  tier:
+                    type: integer
+                    description: Report tier (1=transcribed, 2=issuer_signed, 3=auditor_signed)
+                  bps:
+                    type: integer
+                    description: Coverage in basis points (null when nothing is owed)
+                  as_of:
+                    type: string
+                    format: date-time
+                    description: Report as_of timestamp
+                  reporter:
+                    type: string
+                    description: Reporter address
+                  doc_uri:
+                    type: string
+                    description: Report document URI
+                required: [sac, tier, bps, as_of, reporter]
+            total_assets:
+              type: integer
+              description: Total number of assets the reporter has reports for
+          required: [contributions]
+  '400':
+    description: Invalid request parameter
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/breakdowns/{hash}",
 			Handle:  (*Server).breakdown,
 			Doc: `
@@ -1329,6 +1834,31 @@ responses:
       application/json:
         schema:
           $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/governance/votes",
+			Handle:  (*Server).governanceVotes,
+			Doc: `
+summary: List active on-chain governance votes
+description: >
+  Active upgrade proposals on Plimsoll contracts. Pending contract upgrades are
+  the governance actions the contracts expose today. Each vote is derived from
+  upgrade_proposed events and is active until upgrade_executed,
+  upgrade_cancelled or a later proposal supersedes it. ready and
+  ledgers_remaining are measured against latest_ledger.
+operationId: listGovernanceVotes
+parameters:
+  - $ref: '#/components/parameters/Limit'
+responses:
+  '200':
+    description: Active governance votes
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/GovernanceVotes'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'`,
 		},
 		{
 			Method:  "GET",
@@ -1370,6 +1900,76 @@ responses:
           $ref: '#/components/schemas/TimeLockedActions'
   '400':
     $ref: '#/components/responses/InvalidRequest'`,
+		},
+		{
+			Method:  "POST",
+			Pattern: "/v1/admin/reporter/{address}/suspend",
+			Handle:  (*Server).suspendReporter,
+			Doc: `
+summary: Temporarily suspend a reporter in the indexer API
+description: >
+  Requires Authorization: Bearer <WEBHOOK_ADMIN_TOKEN>. The suspension is
+  local administrative metadata and does not revoke the reporter on chain or
+  change contract-derived coverage. It expires automatically at suspended_until.
+operationId: suspendReporter
+security:
+  - WebhookAdminAuth: []
+parameters:
+  - name: address
+    in: path
+    required: true
+    schema:
+      type: string
+      pattern: '^G[A-Z2-7]{55}$'
+requestBody:
+  required: true
+  content:
+    application/json:
+      schema:
+        type: object
+        properties:
+          suspended_until:
+            type: string
+            format: date-time
+            description: Future RFC3339 timestamp when the local suspension expires.
+        required: [suspended_until]
+responses:
+  '200':
+    description: Reporter suspension recorded
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            address:
+              type: string
+            status:
+              type: string
+              enum: [suspended]
+            suspended_until:
+              type: string
+              format: date-time
+          required: [address, status, suspended_until]
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '401':
+    description: Missing or invalid admin token
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '404':
+    description: No active reporter at this address
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '503':
+    description: Reporter suspension is not configured
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
 		},
 		{
 			Method:  "GET",
@@ -1437,6 +2037,43 @@ responses:
       text/event-stream:
         schema:
           type: string
+  '503':
+    description: Streaming is not configured, or the subscriber cap is reached
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/stream",
+			Handle:  (*Server).assetEvents,
+			Doc: `
+summary: Stream ingested contract events for an asset
+operationId: streamAssetEvents
+description: |
+  Emits asset_listed, supply_posted and reserve_posted frames for this asset
+  as they commit during ingestion. Frames use the same event payloads as
+  GET /v1/events and support Last-Event-ID replay.
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - name: Last-Event-ID
+    in: header
+    required: false
+    description: Event id to resume after; the last id the client received.
+    schema:
+      type: string
+responses:
+  '200':
+    description: Server-sent event stream containing this asset's events
+    content:
+      text/event-stream:
+        schema:
+          type: string
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    $ref: '#/components/responses/AssetNotFound'
   '503':
     description: Streaming is not configured, or the subscriber cap is reached
     content:

@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stellar/go-stellar-sdk/keypair"
+
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/secrets"
 )
 
@@ -82,12 +84,102 @@ func setBase(t *testing.T) {
 		"SECRETS_PROVIDER", "SUPPLY_POSTER_SECRET", "SUPPLY_POSTER_SECRET_FILE",
 		"SUPPLY_POSTER_SECRET_NAME", "DATABASE_PASSWORD_SECRET_NAME",
 		"METRICS_ENABLED", "LOG_LEVEL", "LOG_LEVEL_API", "LOG_LEVEL_WORKER", "LOG_LEVEL_INGEST",
+		"COVERAGE_GAP_LEDGERS",
+		"RATE_LIMIT_ENABLED", "RATE_LIMITING_ENABLED",
+		"RATE_LIMIT_PER_IP", "RATE_LIMIT_IP", "RATE_LIMIT_REQUESTS_PER_IP",
+		"RATE_LIMIT_IP_RPM", "RATE_LIMIT_PER_IP_RPM", "RATE_LIMIT_IP_PER_MINUTE",
+		"RATE_LIMIT_PER_IP_PER_MINUTE", "RATE_LIMIT_MAX_PER_IP",
+		"RATE_LIMIT_PER_KEY", "RATE_LIMIT_KEY", "RATE_LIMIT_REQUESTS_PER_KEY",
+		"RATE_LIMIT_KEY_RPM", "RATE_LIMIT_PER_KEY_RPM", "RATE_LIMIT_KEY_PER_MINUTE",
+		"RATE_LIMIT_PER_KEY_PER_MINUTE", "RATE_LIMIT_MAX_PER_KEY",
+		"RATE_LIMIT_WINDOW", "RATE_LIMIT_PERIOD",
 	} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("DATABASE_URL", "postgres://x")
 	t.Setenv("COVERAGE_LEDGER_ID", testContract)
 	t.Setenv("REPORTER_REGISTRY_ID", testContract)
+}
+
+func TestRateLimitConfiguration(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.RateLimitEnabled || got.RateLimitPerIP != 120 || got.RateLimitPerKey != 600 ||
+		got.RateLimitWindow != time.Minute {
+		t.Fatalf("rate limit defaults = enabled:%v perIP:%d perKey:%d window:%s",
+			got.RateLimitEnabled, got.RateLimitPerIP, got.RateLimitPerKey, got.RateLimitWindow)
+	}
+
+	setBase(t)
+	t.Setenv("RATE_LIMIT_ENABLED", "false")
+	t.Setenv("RATE_LIMIT_PER_IP", "5")
+	t.Setenv("RATE_LIMIT_PER_KEY", "0")
+	t.Setenv("RATE_LIMIT_WINDOW", "30s")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RateLimitEnabled || got.RateLimitPerIP != 5 || got.RateLimitPerKey != 0 ||
+		got.RateLimitWindow != 30*time.Second {
+		t.Fatalf("custom rate limits = %+v", got)
+	}
+
+	setBase(t)
+	t.Setenv("RATE_LIMIT_IP", "7")
+	t.Setenv("RATE_LIMIT_KEY_RPM", "70")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RateLimitPerIP != 7 || got.RateLimitPerKey != 70 {
+		t.Fatalf("alias rate limits = perIP:%d perKey:%d, want 7/70", got.RateLimitPerIP, got.RateLimitPerKey)
+	}
+
+	for _, tc := range []struct{ name, value string }{
+		{"RATE_LIMIT_ENABLED", "maybe"},
+		{"RATE_LIMIT_PER_IP", "-1"},
+		{"RATE_LIMIT_PER_KEY", "nope"},
+		{"RATE_LIMIT_WINDOW", "0s"},
+		{"RATE_LIMIT_WINDOW", "soon"},
+	} {
+		t.Run(tc.name+"="+tc.value, func(t *testing.T) {
+			setBase(t)
+			t.Setenv(tc.name, tc.value)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), tc.name) {
+				t.Fatalf("Load() error = %v, want error naming %s", err, tc.name)
+			}
+		})
+	}
+}
+
+func TestCoverageGapLedgerThreshold(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CoverageGapLedgers != 100 {
+		t.Fatalf("default coverage gap threshold = %d, want 100", got.CoverageGapLedgers)
+	}
+
+	t.Setenv("COVERAGE_GAP_LEDGERS", "250")
+	got, err = Load()
+	if err != nil || got.CoverageGapLedgers != 250 {
+		t.Fatalf("custom coverage gap threshold = %d, err = %v", got.CoverageGapLedgers, err)
+	}
+
+	for _, invalid := range []string{"0", "-1", "4294967296", "nope"} {
+		t.Run(invalid, func(t *testing.T) {
+			setBase(t)
+			t.Setenv("COVERAGE_GAP_LEDGERS", invalid)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "COVERAGE_GAP_LEDGERS") {
+				t.Fatalf("Load() error = %v, want invalid threshold error", err)
+			}
+		})
+	}
 }
 
 func TestWebhookConfigurationMustBeComplete(t *testing.T) {
@@ -1156,5 +1248,33 @@ func TestMaxRPCDriftLedgers(t *testing.T) {
 	t.Setenv("MAX_RPC_DRIFT_LEDGERS", "-1")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MAX_RPC_DRIFT_LEDGERS") {
 		t.Fatalf("want an error naming MAX_RPC_DRIFT_LEDGERS, got %v", err)
+	}
+}
+
+func TestEventFilterConfiguration(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil || !got.EventFilter.All() {
+		t.Fatalf("default filter = %v, %v; want every type", got.EventFilter.Names(), err)
+	}
+
+	t.Setenv("INGEST_EVENT_TYPES", "asset_listed,reserve_posted")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.EventFilter.Allows("reserve_posted") || got.EventFilter.Allows("supply_posted") {
+		t.Fatalf("filter = %v", got.EventFilter.Names())
+	}
+
+	// The poster decides whether to post from the snapshots it has indexed.
+	t.Setenv("SUPPLY_POSTER_SECRET", keypair.MustRandom().Seed())
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "must include supply_posted") {
+		t.Fatalf("posting without supply_posted: err = %v", err)
+	}
+
+	t.Setenv("INGEST_EVENT_TYPES", "nonsense")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "INGEST_EVENT_TYPES") {
+		t.Fatalf("unknown type: err = %v", err)
 	}
 }

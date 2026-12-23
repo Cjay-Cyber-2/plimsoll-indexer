@@ -14,6 +14,8 @@ One process (`cmd/plimsoll-indexer`) runs these jobs and an HTTP server on
 | Event ingester | `ingest` | `INGEST_INTERVAL` (10s) | no |
 | Reporter watcher | `reporters` | `REPORTER_INTERVAL` (5s, about one ledger) | no |
 | State reconciler | `reconcile` | `RECONCILE_INTERVAL` (15m) | no |
+| Reporter score decay | `reporter_score_decay` | `REPORTER_SCORE_INTERVAL` (1h) | no |
+| Event dead-letter retry | `event_dlq` | `EVENT_DLQ_INTERVAL` (1m) | no |
 | stellar.toml sync | `toml` | checked every minute, each asset refreshed every `TOML_INTERVAL` (6h) | no |
 | Coverage alerts | `webhooks` | `WEBHOOK_INTERVAL` (1m) | no |
 | Supply poster | `poster` | `POST_INTERVAL` (15m), reposts after `REPOST_AFTER` (6h) | yes, `SUPPLY_POSTER_SECRET` |
@@ -55,7 +57,13 @@ documented below and prints a table of variable, expected type, current value
 | `SUPPLY_POSTER_SECRET` | empty | Empty runs read-only. Never log or share it. |
 | `WEBHOOK_ADMIN_TOKEN` | empty | Enables authenticated webhook management when set with `WEBHOOK_ENCRYPTION_KEY`. |
 | `WEBHOOK_API_KEYS` | empty | Optional comma-separated owner API keys; each can delete only its own webhooks. |
-| `SHUTDOWN_TIMEOUT` | `30s` | Maximum time to drain in-flight jobs and stop HTTP connections. |
+| `SHUTDOWN_TIMEOUT` | `30s` | Maximum time to drain in-flight jobs and stop HTTP connections. In-flight work, including a supply transaction already sent, may finish within this budget. |
+| `REPORTER_SCORE_INTERVAL` | `1h` | How often reporter scores are recomputed. |
+| `REPORTER_SCORE_GRACE` | `720h` | Time since a reporter's last report before its score starts to decay. `0` starts decay at once. |
+| `REPORTER_SCORE_DECAY_PER_DAY` | `100` | Points lost per full day a reporter stays dark after the grace period. `0` disables decay. |
+| `EVENT_DLQ_INTERVAL` | `1m` | How often dead-lettered events are retried. |
+| `EVENT_DLQ_MAX_ATTEMPTS` | `5` | Total attempts before a dead-lettered event is marked dead. |
+| `EVENT_DLQ_RETRY_BASE` | `30s` | Delay before the first retry; doubles after each later failure. |
 | `WEBHOOK_ENCRYPTION_KEY` | empty | Base64-encoded 32-byte key (`openssl rand -base64 32`); keep stable to preserve webhook delivery. |
 
 | `WEBHOOK_ADMIN_TOKEN` | empty | Enables authenticated webhook management for both the issuer TOML subscriptions and the coverage alerts. |
@@ -122,9 +130,10 @@ version each database is at. To see what a new version will change first, run it
 binary with `migrate -dry-run`: it prints the pending migrations and their SQL
 in a read-only transaction. It does not run them, so it cannot tell whether one
 would fail on the data or how long it would take. Stop with `SIGINT` or `SIGTERM`: HTTP requests and
-jobs in flight get up to `SHUTDOWN_TIMEOUT` (30s) to end. A supply post in
-flight is cancelled rather than finished, so on an instance that posts follow
-[Drain and restart the supply poster](runbook-poster-drain.md).
+jobs in flight get up to `SHUTDOWN_TIMEOUT` (30s) to finish. No new job tick
+starts during shutdown, and a supply post already in flight keeps its context
+until it completes or the deadline hits. If `SHUTDOWN_TIMEOUT` is shorter than
+the post's poll window it can still be cancelled at the deadline.
 
 ## Health checks
 
@@ -187,7 +196,9 @@ Logs are JSON (`log/slog`). Key messages:
 | Level | Message | Meaning and action |
 | --- | --- | --- |
 | error | `job failed` (`job`, `err`) | A tick failed; it will retry. Persistent failures need the `err` investigated. |
-| error | `shutdown deadline reached with jobs still running` (`running_jobs`) | These jobs did not end within `SHUTDOWN_TIMEOUT`. If `poster` is listed, check for an [interrupted post](runbook-poster-drain.md#3-check-for-an-interrupted-post). |
+| error | `shutdown deadline reached with jobs still running` (`running_jobs`) | These jobs did not end within `SHUTDOWN_TIMEOUT` and were cancelled. If `poster` is listed, check for an [interrupted post](runbook-poster-drain.md#3-check-for-an-interrupted-post). |
+| info | `reporter score decayed` (`reporter`, `previous`, `score`, `last_activity`) | The score decay job lowered a dark reporter's score. |
+| warn/error | `dead-lettered event retry failed` / `event moved to dead letter after exhausting retries` (`event_id`, `attempts`) | A failed event could not be processed on retry. Inspect `event_dlq` for the last error. |
 | error | `horizons disagree about supply` | The two Horizons reported different totals for the same ledger. The post is refused. Do not override: find out which Horizon is wrong. |
 | warn | `supply cross-check unavailable` | `HORIZON_CHECK_URL` is down. Posting continues unchecked. |
 | warn | `supply not cross-checked: horizons are at different ledgers` | Ledger skew after a retry. Posting continues. Frequent occurrences mean the two Horizons lag each other. |

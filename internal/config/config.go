@@ -164,6 +164,18 @@ type Config struct {
 	// ReporterStaleThreshold is how old a reporter's latest report may be
 	// before ingestion logs a warning. Zero disables the check.
 	ReporterStaleThreshold time.Duration
+
+	// Reporter score decay (#267). A reporter's score stays full until
+	// ReporterScoreGrace has passed since their last report, then drops by
+	// ReporterScoreDecayPerDay for each full day dark.
+	ReporterScoreInterval    time.Duration
+	ReporterScoreGrace       time.Duration
+	ReporterScoreDecayPerDay int64
+
+	// Event dead-letter retry policy (#306).
+	EventDLQInterval    time.Duration
+	EventDLQMaxAttempts int
+	EventDLQRetryBase   time.Duration
 }
 
 // Field is one environment variable's entry in a Report.
@@ -450,6 +462,24 @@ func Validate() (Config, Report) {
 		*f.dst = n
 	}
 
+	reporterDecayValue := envOr("REPORTER_SCORE_DECAY_PER_DAY", "100")
+	i = rep.add("REPORTER_SCORE_DECAY_PER_DAY", "non-negative int64", reporterDecayValue, false, false)
+	reporterDecay, err := strconv.ParseInt(reporterDecayValue, 10, 64)
+	if err != nil || reporterDecay < 0 {
+		rep.fail(i, fmt.Errorf("REPORTER_SCORE_DECAY_PER_DAY %q is not a non-negative int64", reporterDecayValue))
+	} else {
+		c.ReporterScoreDecayPerDay = reporterDecay
+	}
+
+	dlqAttemptsValue := envOr("EVENT_DLQ_MAX_ATTEMPTS", "5")
+	i = rep.add("EVENT_DLQ_MAX_ATTEMPTS", "positive integer", dlqAttemptsValue, false, false)
+	dlqAttempts, err := strconv.Atoi(dlqAttemptsValue)
+	if err != nil || dlqAttempts < 1 {
+		rep.fail(i, fmt.Errorf("EVENT_DLQ_MAX_ATTEMPTS must be a positive integer, got %q", dlqAttemptsValue))
+	} else {
+		c.EventDLQMaxAttempts = dlqAttempts
+	}
+
 	retentionValue := envOr("RETENTION_DAYS", "365")
 	i = rep.add("RETENTION_DAYS", "non-negative integer", retentionValue, false, false)
 	retention, err := strconv.Atoi(retentionValue)
@@ -636,6 +666,10 @@ func (c *Config) loadDurations(rep *Report) {
 		{name: "REPORTER_INTERVAL", def: "5s", dst: &c.ReporterInterval},
 		{name: "HTTP_KEEPALIVE_TIMEOUT", def: "90s", dst: &c.HTTPKeepAlive},
 		{name: "REPORTER_STALE_THRESHOLD", def: "720h", dst: &c.ReporterStaleThreshold, zeroDisables: true},
+		{name: "REPORTER_SCORE_INTERVAL", def: "1h", dst: &c.ReporterScoreInterval},
+		{name: "REPORTER_SCORE_GRACE", def: "720h", dst: &c.ReporterScoreGrace, zeroDisables: true},
+		{name: "EVENT_DLQ_INTERVAL", def: "1m", dst: &c.EventDLQInterval},
+		{name: "EVENT_DLQ_RETRY_BASE", def: "30s", dst: &c.EventDLQRetryBase},
 		{name: "SHUTDOWN_TIMEOUT", def: "30s", dst: &c.ShutdownTimeout},
 	}
 	for _, d := range durations {

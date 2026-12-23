@@ -18,6 +18,8 @@ var eventNeeds = map[string][]string{
 	EventReservePosted:           {EventAssetListed},
 	EventReportDisputed:          {EventDisputeResolved, EventReservePosted},
 	EventDisputeResolved:         {EventReportDisputed},
+	EventBondLocked:              {EventBondReleased},
+	EventBondReleased:            {EventBondLocked},
 	EventAssetGroupSet:           {EventAssetGroupRemoved},
 	EventAssetGroupRemoved:       {EventAssetGroupSet},
 	EventGroupCoverageUpdated:    {EventAssetGroupSet},

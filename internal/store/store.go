@@ -246,7 +246,9 @@ func (s *Store) ApplyEvents(ctx context.Context, name, cursor string, ledger uin
 			return err
 		}
 		if inserted {
-			written = append(written, ev)
+			if _, failed := ev.(soroban.FailedEvent); !failed {
+				written = append(written, ev)
+			}
 		}
 	}
 	// GREATEST keeps the recorded event position monotonic, so a page that
@@ -467,10 +469,19 @@ func applyEvent(ctx context.Context, tx pgx.Tx, ev any) (bool, error) {
 	var tag pgconn.CommandTag
 	var err error
 	switch e := ev.(type) {
+	case soroban.FailedEvent:
+		if err := applyFailedEvent(ctx, tx, e); err != nil {
+			return false, err
+		}
+		return true, nil
 	case soroban.ReportDisputed:
 		tag, err = applyReportDisputed(ctx, tx, e)
 	case soroban.DisputeResolved:
 		tag, err = applyDisputeResolved(ctx, tx, e)
+	case soroban.BondLocked:
+		tag, err = applyBondLocked(ctx, tx, e)
+	case soroban.BondReleased:
+		tag, err = applyBondReleased(ctx, tx, e)
 	case soroban.AssetGroupSet:
 		tag, err = applyAssetGroupSet(ctx, tx, e)
 	case soroban.AssetGroupRemoved:

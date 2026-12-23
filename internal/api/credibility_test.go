@@ -1,12 +1,17 @@
 package api
 
 import (
-	"math/big"
+	"log/slog"
+	"io"
+	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
-
+	"math/big"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
 )
+
 
 func TestCredibilityWeightsEndpoint(t *testing.T) {
 	name := "Acme"
@@ -68,6 +73,9 @@ func TestCredibilityWeightsRejectsAndEmpties(t *testing.T) {
 		t.Errorf("an asset with no reporters = %+v, want an empty array and a zero total", body)
 	}
 }
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
 
 func TestAssetBondEndpoint(t *testing.T) {
 	name := "Acme"
@@ -77,7 +85,7 @@ func TestAssetBondEndpoint(t *testing.T) {
 		{Reporter: "GUNKNOWN", Tier: coverage.TierIssuerSigned, ReportCount: 1, LastReportAsOf: now},
 		{Reporter: "GKNOWN", Name: &name, Tier: coverage.TierAuditorSigned, ReportCount: 3, LastReportAsOf: now, Stake: large},
 	}}
-	srv := serverFor(f)
+	srv := serverFor(f, testLogger())
 	defer srv.Close()
 
 	body := get(t, srv, "/v1/assets/"+sac+"/bond", http.StatusOK)
@@ -120,5 +128,34 @@ func TestAssetBondRejectsInvalidAssetAndTier(t *testing.T) {
 		if body := get(t, srv, path, want.status); body["code"] != want.code {
 			t.Errorf("%s: code = %v, want %s", path, body["code"], want.code)
 		}
+	}
+}
+
+func TestHandleReporterAssets(t *testing.T) {
+	db := &mockStore{
+		reporterAssetsFunc: func(ctx context.Context, address string) ([]string, error) {
+			if address == "GVALID" {
+				return []string{"CCAS1", "CCAS2"}, nil
+			}
+			return []string{}, nil
+		},
+	}
+	s := &Server{db: db, log: testLogger()}
+	router := s.routes()
+
+	req := httptest.NewRequest("GET", "/v1/reporters/GVALID/assets", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+
+	var assets []string
+	if err := json.Unmarshal(rec.Body.Bytes(), &assets); err != nil {
+		t.Fatalf("decode json: %v", err)
+	}
+	if len(assets) != 2 || assets[0] != "CCAS1" || assets[1] != "CCAS2" {
+		t.Fatalf("assets = %v, want [CCAS1, CCAS2]", assets)
 	}
 }

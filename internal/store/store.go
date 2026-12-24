@@ -518,7 +518,12 @@ func (s *Store) rawEventsAfter(ctx context.Context, after string, limit int) ([]
 // SuspendReporter records an indexer-local suspension until until. It does not
 // change the reporter's on-chain registration or the contract's coverage.
 func (s *Store) SuspendReporter(ctx context.Context, address string, until time.Time) error {
-	tag, err := s.pool.Exec(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin suspend reporter: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx, `
 		INSERT INTO reporter_suspensions (address, suspended_until)
 		SELECT address, $2 FROM reporters
 		WHERE address = $1 AND active = true
@@ -530,6 +535,13 @@ func (s *Store) SuspendReporter(ctx context.Context, address string, until time.
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
+	}
+	if err := recordAudit(ctx, tx, "", "reporter.suspend", "reporter", address,
+		map[string]any{"suspended_until": until.UTC()}); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit suspend reporter: %w", err)
 	}
 	return nil
 }
@@ -1913,6 +1925,10 @@ func (s *Store) CreateWebhook(ctx context.Context, url, secretHash string, ciphe
 	if err != nil {
 		return Webhook{}, fmt.Errorf("create webhook: %w", err)
 	}
+	if err := recordAudit(ctx, tx, "", "webhook.create", "webhook", strconv.FormatInt(w.ID, 10),
+		map[string]any{"url": url}); err != nil {
+		return Webhook{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return Webhook{}, fmt.Errorf("commit webhook: %w", err)
 	}
@@ -1974,6 +1990,9 @@ func (s *Store) DeleteWebhook(ctx context.Context, id int64, ownerKeyHash string
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM webhooks WHERE id = $1`, id); err != nil {
 		return fmt.Errorf("delete webhook: %w", err)
+	}
+	if err := recordAudit(ctx, tx, "", "webhook.delete", "webhook", strconv.FormatInt(id, 10), nil); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit delete webhook: %w", err)
@@ -2156,12 +2175,22 @@ func (s *Store) RetryWebhookDelivery(ctx context.Context, id int64, nextRetry ti
 }
 
 func (s *Store) CreateAPIKey(ctx context.Context, keyHash string) (int64, error) {
-	var id int64
-	err := s.pool.QueryRow(ctx,
-		`INSERT INTO api_keys (key_hash) VALUES ($1) RETURNING id`, keyHash,
-	).Scan(&id)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
+		return 0, fmt.Errorf("begin create API key: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var id int64
+	if err := tx.QueryRow(ctx,
+		`INSERT INTO api_keys (key_hash) VALUES ($1) RETURNING id`, keyHash,
+	).Scan(&id); err != nil {
 		return 0, fmt.Errorf("create API key: %w", err)
+	}
+	if err := recordAudit(ctx, tx, "", "api_key.create", "api_key", strconv.FormatInt(id, 10), nil); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit API key: %w", err)
 	}
 	return id, nil
 }
@@ -2274,11 +2303,26 @@ func (s *Store) UpdateWebhookDLQFailure(ctx context.Context, webhookID, id int64
 }
 
 func (s *Store) DeleteWebhookDLQ(ctx context.Context, webhookID, id int64) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM webhook_dlq WHERE webhook_id = $1 AND id = $2`, webhookID, id)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("begin delete webhook DLQ entry: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx, `DELETE FROM webhook_dlq WHERE webhook_id = $1 AND id = $2`, webhookID, id)
 	if err != nil {
 		return false, fmt.Errorf("delete webhook DLQ entry: %w", err)
 	}
-	return tag.RowsAffected() != 0, nil
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+	if err := recordAudit(ctx, tx, "", "webhook_dlq.delete", "webhook_dlq", strconv.FormatInt(id, 10),
+		map[string]any{"webhook_id": webhookID}); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit delete webhook DLQ entry: %w", err)
+	}
+	return true, nil
 }
 
 // posterLockKey is the Postgres advisory lock key for the supply poster.
@@ -2481,6 +2525,14 @@ func (s *Store) Prune(ctx context.Context, cutoff time.Time) (PruneResult, error
 	if _, err := tx.Exec(ctx, `REFRESH MATERIALIZED VIEW latest_coverage`); err != nil {
 		return out, fmt.Errorf("refresh latest_coverage after prune: %w", err)
 	}
+	if err := recordAudit(ctx, tx, "", "retention.prune", "retention", cutoff.UTC().Format(time.RFC3339),
+		map[string]any{
+			"supply_snapshots": out.SupplySnapshots,
+			"reserve_reports":  out.ReserveReports,
+			"breakdowns":       out.Breakdowns,
+		}); err != nil {
+		return out, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return out, fmt.Errorf("commit prune: %w", err)
 	}
@@ -2596,8 +2648,19 @@ func (s *Store) DeleteEventsFromLedger(ctx context.Context, from uint32) (Reinde
 // ResetIngestCursor removes the saved cursor so the next ingest starts from
 // the configured StartLedger instead of resuming after the discarded range.
 func (s *Store) ResetIngestCursor(ctx context.Context, name string) error {
-	if _, err := s.pool.Exec(ctx, `DELETE FROM ingest_cursor WHERE name = $1`, name); err != nil {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin reset ingest cursor: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `DELETE FROM ingest_cursor WHERE name = $1`, name); err != nil {
 		return fmt.Errorf("reset ingest cursor: %w", err)
+	}
+	if err := recordAudit(ctx, tx, "", "ingest_cursor.reset", "ingest_cursor", name, nil); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit reset ingest cursor: %w", err)
 	}
 	return nil
 }

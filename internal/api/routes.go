@@ -2114,6 +2114,75 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/admin/audit-trail",
+			Handle:  (*Server).auditTrail,
+			Doc: `
+summary: List the audit trail of data mutations
+description: >
+  Requires Authorization: Bearer <WEBHOOK_ADMIN_TOKEN>. Returns store audit
+  entries newest first, optionally filtered by actor, action, entity_type and
+  entity_id, with cursor pagination via after.
+operationId: listAuditTrail
+security:
+  - WebhookAdminAuth: []
+parameters:
+  - name: actor
+    in: query
+    schema:
+      type: string
+  - name: action
+    in: query
+    schema:
+      type: string
+  - name: entity_type
+    in: query
+    schema:
+      type: string
+  - name: entity_id
+    in: query
+    schema:
+      type: string
+  - name: after
+    in: query
+    description: Return entries older than this audit entry id.
+    schema:
+      type: integer
+  - name: limit
+    in: query
+    schema:
+      type: integer
+      default: 100
+      minimum: 1
+      maximum: 1000
+responses:
+  '200':
+    description: Audit trail entries
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            entries:
+              type: array
+              items:
+                $ref: '#/components/schemas/AuditTrailEntry'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '401':
+    description: Missing or invalid admin token
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '503':
+    description: Audit trail is not configured
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/contracts/{contract}/versions",
 			Handle:  (*Server).contractVersions,
 			Doc: `

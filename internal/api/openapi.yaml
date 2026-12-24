@@ -1928,6 +1928,72 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /v1/admin/audit-trail:
+    get:
+      deprecated: true
+      summary: List the audit trail of data mutations
+      description: >
+        Requires Authorization: Bearer <WEBHOOK_ADMIN_TOKEN>. Returns store audit
+        entries newest first, optionally filtered by actor, action, entity_type and
+        entity_id, with cursor pagination via after.
+      operationId: listAuditTrail
+      security:
+        - WebhookAdminAuth: []
+      parameters:
+        - name: actor
+          in: query
+          schema:
+            type: string
+        - name: action
+          in: query
+          schema:
+            type: string
+        - name: entity_type
+          in: query
+          schema:
+            type: string
+        - name: entity_id
+          in: query
+          schema:
+            type: string
+        - name: after
+          in: query
+          description: Return entries older than this audit entry id.
+          schema:
+            type: integer
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 100
+            minimum: 1
+            maximum: 1000
+      responses:
+        '200':
+          description: Audit trail entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AuditTrailEntry'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '401':
+          description: Missing or invalid admin token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Audit trail is not configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /v1/contracts/{contract}/versions:
     get:
       deprecated: true
@@ -4065,6 +4131,71 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /v2/admin/audit-trail:
+    get:
+      summary: List the audit trail of data mutations
+      description: >
+        Requires Authorization: Bearer <WEBHOOK_ADMIN_TOKEN>. Returns store audit
+        entries newest first, optionally filtered by actor, action, entity_type and
+        entity_id, with cursor pagination via after.
+      operationId: listAuditTrail
+      security:
+        - WebhookAdminAuth: []
+      parameters:
+        - name: actor
+          in: query
+          schema:
+            type: string
+        - name: action
+          in: query
+          schema:
+            type: string
+        - name: entity_type
+          in: query
+          schema:
+            type: string
+        - name: entity_id
+          in: query
+          schema:
+            type: string
+        - name: after
+          in: query
+          description: Return entries older than this audit entry id.
+          schema:
+            type: integer
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 100
+            minimum: 1
+            maximum: 1000
+      responses:
+        '200':
+          description: Audit trail entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AuditTrailEntry'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '401':
+          description: Missing or invalid admin token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Audit trail is not configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /v2/contracts/{contract}/versions:
     get:
       summary: List the code a Plimsoll contract has run
@@ -5947,6 +6078,27 @@ components:
       required:
         - code
         - message
+    AuditTrailEntry:
+      type: object
+      description: One data mutation recorded in the audit trail.
+      properties:
+        id:
+          type: integer
+        occurred_at:
+          type: string
+          format: date-time
+        actor:
+          type: string
+        action:
+          type: string
+        entity_type:
+          type: string
+        entity_id:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+      required: [id, occurred_at, actor, action, entity_type, entity_id, details]
     WebhookDLQ:
       type: object
       description: A payload that exhausted its retries.

@@ -70,5 +70,7 @@ INSERT INTO coverage_webhook_deliveries (webhook_id, payload) SELECT id, '{}' FR
 INSERT INTO materialized_view_refreshes (view_name, is_concurrent, triggered_by, started_at, duration_ms)
     VALUES ('latest_coverage', true, 'api', '2026-10-02T05:00:00Z', 42);
 INSERT INTO webhook_delivery_queue (url, payload, next_retry_at) VALUES ('https://receiver.example/a', '{}', '2026-10-02T06:00:00Z');
+INSERT INTO audit_trail (actor, action, entity_type, entity_id, details)
+    VALUES ('admin', 'webhook.create', 'webhook', '1', '{"url":"https://receiver.example/a"}');
 
 REFRESH MATERIALIZED VIEW latest_coverage;

@@ -1459,6 +1459,27 @@ schemas:
     required:
       - code
       - message
+  AuditTrailEntry:
+    type: object
+    description: One data mutation recorded in the audit trail.
+    properties:
+      id:
+        type: integer
+      occurred_at:
+        type: string
+        format: date-time
+      actor:
+        type: string
+      action:
+        type: string
+      entity_type:
+        type: string
+      entity_id:
+        type: string
+      details:
+        type: object
+        additionalProperties: true
+    required: [id, occurred_at, actor, action, entity_type, entity_id, details]
   WebhookDLQ:
     type: object
     description: A payload that exhausted its retries.

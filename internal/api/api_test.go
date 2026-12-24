@@ -69,6 +69,7 @@ type fake struct {
 	vaults             map[string]coverage.Vault
 	tomlSnapshots      map[string]coverage.IssuerTomlSnapshot
 	audit              []store.AuditEvent
+	auditTrail         []store.AuditEntry
 	stakes             map[string][]coverage.ReporterStake
 	tierReports        map[string][]coverage.ReporterTierReports
 	diversity          map[string]*coverage.Diversity
@@ -484,6 +485,32 @@ func (f *fake) AuditHistory(_ context.Context, sac string, after *store.AuditCur
 	}
 	if len(out) > limit {
 		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (f *fake) ListAuditTrail(_ context.Context, filter store.AuditFilter) ([]store.AuditEntry, error) {
+	var out []store.AuditEntry
+	for _, e := range f.auditTrail {
+		if filter.Actor != "" && e.Actor != filter.Actor {
+			continue
+		}
+		if filter.Action != "" && e.Action != filter.Action {
+			continue
+		}
+		if filter.EntityType != "" && e.EntityType != filter.EntityType {
+			continue
+		}
+		if filter.EntityID != "" && e.EntityID != filter.EntityID {
+			continue
+		}
+		if filter.AfterID > 0 && e.ID >= filter.AfterID {
+			continue
+		}
+		out = append(out, e)
+		if filter.Limit > 0 && len(out) == filter.Limit {
+			break
+		}
 	}
 	return out, nil
 }

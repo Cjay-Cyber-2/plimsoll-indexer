@@ -531,11 +531,6 @@ func decodePage(events []protocol.EventInfo, filter soroban.EventFilter) ([]soro
 	return raw, decoded, nil
 }
 
-// startLedger clamps the configured start to RPC's retention window.
-func (in *Ingester) startLedger(ctx context.Context, contractIDs []string) (uint32, error) {
-	return in.startLedgerFrom(ctx, contractIDs, 0)
-}
-
 // startLedgerFrom resolves the first ledger to request. committed, when set,
 // is the last ledger the store committed before a crash; resuming from it
 // instead of START_LEDGER skips history that is already indexed. ApplyEvents

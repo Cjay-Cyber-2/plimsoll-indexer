@@ -167,6 +167,17 @@ paths:
             application/yaml:
               schema:
                 type: string
+  /openapi.json:
+    get:
+      summary: Get OpenAPI 3.1 specification as JSON
+      operationId: getOpenAPISpecJSON
+      responses:
+        '200':
+          description: OpenAPI specification document in JSON
+          content:
+            application/json:
+              schema:
+                type: object
   /docs:
     get:
       summary: Interactive API documentation

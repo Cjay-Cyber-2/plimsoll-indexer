@@ -644,8 +644,23 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) openAPI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/yaml")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(openAPISpec)
+}
+
+func (s *Server) openAPIJSON(w http.ResponseWriter, _ *http.Request) {
+	spec, err := OpenAPIDocumentJSON()
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(spec)
 }
 
 const swaggerUIHTML = `<!DOCTYPE html>
@@ -664,6 +679,7 @@ const swaggerUIHTML = `<!DOCTYPE html>
     window.ui = SwaggerUIBundle({
       url: '/openapi.yaml',
       dom_id: '#swagger-ui',
+      persistAuthorization: true,
     });
   };
 </script>
@@ -678,6 +694,8 @@ const swaggerUIHTML = `<!DOCTYPE html>
 // @Router /docs [get]
 func (s *Server) docsUI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(swaggerUIHTML))
 }

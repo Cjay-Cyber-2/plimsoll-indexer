@@ -210,6 +210,21 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/openapi.json",
+			Handle:  (*Server).openAPIJSON,
+			Doc: `
+summary: Get OpenAPI 3.1 specification as JSON
+operationId: getOpenAPISpecJSON
+responses:
+  '200':
+    description: OpenAPI specification document in JSON
+    content:
+      application/json:
+        schema:
+          type: object`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/docs",
 			Handle:  (*Server).docsUI,
 			Doc: `

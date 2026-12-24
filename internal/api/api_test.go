@@ -2123,6 +2123,47 @@ func TestDocsUI(t *testing.T) {
 	}
 }
 
+func TestOpenAPIJSONEndpointAndDocsHeaders(t *testing.T) {
+	srv := server()
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/openapi.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/openapi.json status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("/openapi.json Content-Type = %q, want application/json", ct)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("/openapi.json Cache-Control = %q, want no-cache", got)
+	}
+	var doc struct {
+		Paths map[string]any `json:"paths"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		t.Fatalf("/openapi.json is not valid JSON: %v", err)
+	}
+	if _, ok := doc.Paths["/v1/assets"]; !ok {
+		t.Fatalf("/openapi.json has no /v1/assets path: %v", doc.Paths["/v1/assets"])
+	}
+
+	docs, err := http.Get(srv.URL + "/docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs.Body.Close()
+	if got := docs.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("/docs X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := docs.Header.Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("/docs Cache-Control = %q, want no-cache", got)
+	}
+}
+
 func TestMetricsEndpoint(t *testing.T) {
 	srv := httptest.NewServer((&Server{
 		Store:   newFake(),

@@ -289,6 +289,14 @@ parameters:
     description: Opaque cursor returned as next_cursor by a previous page
     schema:
       type: string
+  - name: offset
+    in: query
+    required: false
+    description: Number of assets to skip; do not combine with cursor
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
 responses:
   '200':
     description: List of tracked assets
@@ -304,6 +312,9 @@ responses:
             next_cursor:
               type: string
               description: Opaque cursor for the next page, present only when another page exists
+            next_offset:
+              type: integer
+              description: Offset of the next page, present only when an offset page has another page
           required:
             - assets
   '400':
@@ -398,11 +409,17 @@ parameters:
   - name: offset
     in: query
     required: false
-    description: Number of matching assets to skip
+    description: Number of matching assets to skip; do not combine with cursor
     schema:
       type: integer
       minimum: 0
       default: 0
+  - name: cursor
+    in: query
+    required: false
+    description: Opaque cursor returned as next_cursor by a previous page
+    schema:
+      type: string
 responses:
   '200':
     description: Covered assets
@@ -418,6 +435,9 @@ responses:
             next_offset:
               type: integer
               description: Present when another page exists; pass it as offset.
+            next_cursor:
+              type: string
+              description: Opaque cursor for the next page, present when another page exists
           required:
             - assets
   '400':
@@ -988,11 +1008,17 @@ parameters:
   - name: offset
     in: query
     required: false
-    description: Number of disputes to skip
+    description: Number of disputes to skip; do not combine with cursor
     schema:
       type: integer
       minimum: 0
       default: 0
+  - name: cursor
+    in: query
+    required: false
+    description: Opaque cursor returned as next_cursor by a previous page
+    schema:
+      type: string
 responses:
   '200':
     description: Matching disputes
@@ -1015,6 +1041,9 @@ responses:
             next_offset:
               type: integer
               description: Present when another page exists; pass it as offset.
+            next_cursor:
+              type: string
+              description: Opaque cursor for the next page, present when another page exists
           required:
             - disputes
   '400':
@@ -1058,11 +1087,17 @@ parameters:
   - name: offset
     in: query
     required: false
-    description: Number of disputes to skip
+    description: Number of disputes to skip; do not combine with cursor
     schema:
       type: integer
       minimum: 0
       default: 0
+  - name: cursor
+    in: query
+    required: false
+    description: Opaque cursor returned as next_cursor by a previous page
+    schema:
+      type: string
 responses:
   '200':
     description: Disputes for the asset
@@ -1078,6 +1113,9 @@ responses:
             next_offset:
               type: integer
               description: Present when another page exists; pass it as offset.
+            next_cursor:
+              type: string
+              description: Opaque cursor for the next page, present when another page exists
           required:
             - disputes
   '400':
@@ -1348,6 +1386,14 @@ parameters:
     description: Opaque cursor returned as next_cursor by a previous page
     schema:
       type: string
+  - name: offset
+    in: query
+    required: false
+    description: Number of issuers to skip; do not combine with cursor
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
 responses:
   '200':
     description: List of indexed issuers
@@ -1363,6 +1409,9 @@ responses:
             next_cursor:
               type: string
               description: Opaque cursor for the next page, present only when another page exists
+            next_offset:
+              type: integer
+              description: Offset of the next page, present only when an offset page has another page
           required:
             - issuers
   '400':
@@ -1478,11 +1527,17 @@ parameters:
   - name: offset
     in: query
     required: false
-    description: Number of reporters to skip
+    description: Number of reporters to skip; do not combine with cursor
     schema:
       type: integer
       minimum: 0
       default: 0
+  - name: cursor
+    in: query
+    required: false
+    description: Opaque cursor returned as next_cursor by a previous page
+    schema:
+      type: string
 responses:
   '200':
     description: List of registered reporters
@@ -1498,6 +1553,9 @@ responses:
             next_offset:
               type: integer
               description: Present when another page exists; pass it as offset.
+            next_cursor:
+              type: string
+              description: Opaque cursor for the next page, present when another page exists
           required:
             - reporters
   '400':
@@ -1567,6 +1625,12 @@ operationId: listBannedReporters
 parameters:
   - $ref: '#/components/parameters/Limit'
   - $ref: '#/components/parameters/Offset'
+  - name: cursor
+    in: query
+    required: false
+    description: Opaque cursor returned as next_cursor by a previous page
+    schema:
+      type: string
 responses:
   '200':
     description: One page of banned reporters
@@ -1587,6 +1651,9 @@ responses:
             next_offset:
               type: integer
               description: Offset of the next page; absent on the last page
+            next_cursor:
+              type: string
+              description: Opaque cursor for the next page; absent on the last page
           required:
             - banned_reporters
   '400':

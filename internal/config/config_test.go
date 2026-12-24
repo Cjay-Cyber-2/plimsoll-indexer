@@ -1415,6 +1415,42 @@ func TestDatabasePoolAndMigrationConfiguration(t *testing.T) {
 	}
 }
 
+func TestDatabaseRetryConfiguration(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DatabaseConnectRetries != 5 || got.DatabaseRetryBaseDelay != 200*time.Millisecond || got.DatabaseRetryMaxDelay != 5*time.Second {
+		t.Fatalf("defaults = attempts %d, base %v, max %v", got.DatabaseConnectRetries, got.DatabaseRetryBaseDelay, got.DatabaseRetryMaxDelay)
+	}
+
+	t.Setenv("DATABASE_CONNECT_RETRIES", "8")
+	t.Setenv("DATABASE_RETRY_BASE_DELAY", "1s")
+	t.Setenv("DATABASE_RETRY_MAX_DELAY", "30s")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DatabaseConnectRetries != 8 || got.DatabaseRetryBaseDelay != time.Second || got.DatabaseRetryMaxDelay != 30*time.Second {
+		t.Fatalf("configured = attempts %d, base %v, max %v", got.DatabaseConnectRetries, got.DatabaseRetryBaseDelay, got.DatabaseRetryMaxDelay)
+	}
+
+	for name, value := range map[string]string{
+		"DATABASE_CONNECT_RETRIES":  "-1",
+		"DATABASE_RETRY_BASE_DELAY": "-1s",
+		"DATABASE_RETRY_MAX_DELAY":  "soon",
+	} {
+		t.Run(name, func(t *testing.T) {
+			setBase(t)
+			t.Setenv(name, value)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("%s=%q: err = %v, want an error naming it", name, value, err)
+			}
+		})
+	}
+}
+
 func TestAPIKeyAuthEnabledConfiguration(t *testing.T) {
 	setBase(t)
 	got, err := Load()

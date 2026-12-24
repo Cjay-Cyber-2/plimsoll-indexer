@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -120,6 +123,91 @@ func TestTomlSyncRejectsInvalidReserveLink(t *testing.T) {
 	}
 	if strings.Contains(string(db.lastBody), "ftp://issuer.example/reserves.pdf") {
 		t.Fatalf("stored TOML still contains the rejected reserve link: %s", db.lastBody)
+	}
+}
+
+type concurrentTomlFetcher struct {
+	inFlight atomic.Int32
+	max      atomic.Int32
+	pause    time.Duration
+}
+
+func (f *concurrentTomlFetcher) FetchRawSnapshot(context.Context, string, string, string) (stellartoml.Snapshot, error) {
+	n := f.inFlight.Add(1)
+	defer f.inFlight.Add(-1)
+	for {
+		m := f.max.Load()
+		if n <= m || f.max.CompareAndSwap(m, n) {
+			break
+		}
+	}
+	time.Sleep(f.pause)
+	return stellartoml.Snapshot{
+		Info: stellartoml.Info{HomeDomain: "issuer.example"},
+		Hash: strings.Repeat("c", 64),
+	}, nil
+}
+
+type concurrentTomlStore struct {
+	mu     sync.Mutex
+	assets []coverage.Asset
+	hashes map[string]string
+	saved  atomic.Int32
+}
+
+func (s *concurrentTomlStore) ListAssets(context.Context) ([]coverage.Asset, error) {
+	return s.assets, nil
+}
+
+func (s *concurrentTomlStore) SaveToml(context.Context, string, []byte, string, time.Time) error {
+	s.saved.Add(1)
+	return nil
+}
+
+func (s *concurrentTomlStore) RecordAttestation(context.Context, string, string, string, time.Time) error {
+	return nil
+}
+
+func (s *concurrentTomlStore) SaveIssuerTomlSnapshotWithContent(_ context.Context, issuer, _, hash, _ string, _ time.Time) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hashes == nil {
+		s.hashes = make(map[string]string)
+	}
+	old := s.hashes[issuer]
+	s.hashes[issuer] = hash
+	return old, old == "", nil
+}
+
+func TestTomlSyncProcessesAssetsConcurrently(t *testing.T) {
+	const assetCount = 4
+	assets := make([]coverage.Asset, assetCount)
+	for i := range assets {
+		assets[i] = coverage.Asset{
+			SAC:    fmt.Sprintf("CSAC%d", i),
+			Code:   "PUSD",
+			Issuer: fmt.Sprintf("GISSUER%d", i),
+		}
+	}
+	fetcher := &concurrentTomlFetcher{pause: 50 * time.Millisecond}
+	db := &concurrentTomlStore{assets: assets}
+	syncer := &TomlSync{
+		Horizon: tomlTestHorizon{},
+		Fetcher: fetcher,
+		Store:   db,
+		Workers: assetCount,
+		MaxAge:  time.Hour,
+		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:     func() time.Time { return time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC) },
+	}
+	if err := syncer.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.saved.Load(); got != assetCount {
+		t.Fatalf("saved %d assets, want %d", got, assetCount)
+	}
+	if peak := fetcher.max.Load(); peak < 2 {
+		t.Fatalf("max concurrent fetches = %d, want >= 2", peak)
 	}
 }
 

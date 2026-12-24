@@ -73,4 +73,7 @@ INSERT INTO webhook_delivery_queue (url, payload, next_retry_at) VALUES ('https:
 INSERT INTO audit_trail (actor, action, entity_type, entity_id, details)
     VALUES ('admin', 'webhook.create', 'webhook', '1', '{"url":"https://receiver.example/a"}');
 
+INSERT INTO surplus_distributions (sac, event_id, group_id, coverage_bps, floor_bps, surplus_bps, surplus_amount, supply_amount, reserve_amount, tier, as_of, ledger, closed_at) VALUES
+    ('CSAC1', 'surplus-event-1', 'group-1', 9800, 9100, 700, '700', '10000', '9800', 2, '2026-10-02T04:00:00Z', 121, '2026-10-02T04:00:05Z');
+
 REFRESH MATERIALIZED VIEW latest_coverage;

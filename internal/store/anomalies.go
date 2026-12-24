@@ -40,9 +40,9 @@ func (s *Store) SupplyDrops(ctx context.Context, start, end time.Time, minDropBp
 		       div((p.amount - s.amount) * 10000, p.amount)::bigint AS drop_bps,
 		       s.at_ledger, s.posted_at, s.tx_hash,
 		       count(*) OVER ()
-		FROM supply_snapshots s
+		FROM supply_snapshot_values s
 		JOIN LATERAL (
-		    SELECT amount FROM supply_snapshots p
+		    SELECT amount FROM supply_snapshot_values p
 		    WHERE p.sac = s.sac AND p.at_ledger < s.at_ledger
 		    ORDER BY p.at_ledger DESC
 		    LIMIT 1

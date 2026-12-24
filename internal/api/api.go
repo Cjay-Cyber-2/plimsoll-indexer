@@ -237,13 +237,17 @@ func (s *Server) Handler() http.Handler {
 		if rt.ServedBy != "" {
 			continue
 		}
-		var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rt.Handle(s, w, r)
 		})
 		if rt.Premium && s.APIKeyAuthEnabled {
-			h = APIKeyMiddleware(s.APIKeyValidator, s.Log, h)
+			handler = APIKeyMiddleware(s.APIKeyValidator, s.Log, handler)
 		}
-		mux.Handle(rt.Method+" "+rt.Pattern, h)
+		if strings.HasPrefix(rt.Pattern, "/v1/") {
+			mux.Handle(rt.Method+" "+rt.Pattern, deprecatedV1(handler))
+		} else {
+			mux.Handle(rt.Method+" "+rt.Pattern, handler)
+		}
 	}
 	// The documentation page also answers with a trailing slash.
 	mux.HandleFunc("GET /docs/{$}", s.docsUI)
@@ -260,6 +264,15 @@ func (s *Server) Handler() http.Handler {
 		h = s.RateLimit.Middleware(h)
 	}
 	return s.compress(s.cors(errorEnvelope(h)))
+}
+
+func deprecatedV1(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Deprecation", "true")
+		successor := strings.Replace(r.URL.Path, "/v1/", "/v2/", 1)
+		w.Header().Set("Link", "<"+successor+">; rel=\"successor-version\"")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) compress(next http.Handler) http.Handler {

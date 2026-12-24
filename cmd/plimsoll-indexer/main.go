@@ -203,23 +203,19 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		return err
 	}
 	defer db.Close()
-	if cfg.DatabaseAutoMigrate {
-		log.Info("database migrations applied",
-			"pool_max_conns", cfg.DatabasePoolMaxConns,
-			"pool_idle_timeout", cfg.DatabasePoolMaxConnIdleTime.String())
-	} else {
-		log.Warn("automatic database migrations disabled (DATABASE_AUTO_MIGRATE=false)")
-	}
-
-	// The Redis cache is optional: if it cannot be reached at start-up, keep
-	// serving from Postgres rather than failing the process.
-	if cfg.RedisURL != "" {
-		cacheLog := loggers.worker.With("component", "cache")
-		if err := db.EnableCoverageCache(ctx, cfg.RedisURL, cfg.RedisCacheTTL, cacheLog); err != nil {
-			log.Warn("redis coverage cache disabled", "err", err)
-		} else {
-			cacheLog.Info("redis coverage cache enabled", "ttl", cfg.RedisCacheTTL)
+	var apiReader api.Reader = db
+	if cfg.DatabaseReadReplicaURL != "" {
+		replicaPassword := cfg.DatabaseReadReplicaPassword
+		if replicaPassword == "" {
+			replicaPassword = cfg.DatabasePassword
 		}
+		replica, err := store.OpenReadReplica(ctx, cfg.DatabaseReadReplicaURL, replicaPassword)
+		if err != nil {
+			return fmt.Errorf("open database read replica: %w", err)
+		}
+		defer replica.Close()
+		apiReader = replica
+		log.Info("API reads routed to database read replica")
 	}
 
 	// Ingestion publishes into this hub, and /v1/events streams from it. It is
@@ -504,7 +500,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 
 	var graphqlHandler http.Handler
 	if cfg.GraphQLEnabled {
-		graphqlHandler = graphql.NewHandler(db, cfg.IsProduction())
+		graphqlHandler = graphql.NewHandler(apiReader, cfg.IsProduction())
 		log.Info("graphql enabled", "introspection", !cfg.IsProduction())
 	} else {
 		log.Info("graphql disabled (ENABLE_GRAPHQL not set)")
@@ -518,7 +514,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	}
 
 	apiServer := &api.Server{
-		Store: db,
+		Store: apiReader,
 		Network: api.NetworkInfo{
 			NetworkPassphrase:  cfg.NetworkPassphrase,
 			RPCURL:             cfg.RPCURL,

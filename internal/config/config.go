@@ -54,13 +54,18 @@ var Presets = map[string]Preset{
 
 type Config struct {
 	// Network is the preset name the defaults below came from.
-	Network     string
-	Networks    []string
-	DatabaseURL string
+	Network                string
+	Networks               []string
+	DatabaseURL            string
+	DatabaseReadReplicaURL string
 	// DatabasePassword overrides the password in DatabaseURL. ResolveSecrets
 	// fills it from the backend secret named by DatabasePasswordName.
 	DatabasePassword     string
 	DatabasePasswordName string
+	// DatabaseReadReplicaPassword overrides the replica URL password when a
+	// separate replica password secret is configured.
+	DatabaseReadReplicaPassword     string
+	DatabaseReadReplicaPasswordName string
 	// DatabasePoolMaxConns is the maximum number of connections in the pool.
 	// Zero keeps the pgx default, max(4, NumCPU).
 	DatabasePoolMaxConns int32
@@ -352,32 +357,34 @@ func Validate() (Config, Report) {
 	levels := LoadLogLevels()
 
 	c := Config{
-		Network:              primaryNetwork,
-		Networks:             networks,
-		DatabaseURL:          os.Getenv("DATABASE_URL"),
-		DatabasePasswordName: strings.TrimSpace(os.Getenv("DATABASE_PASSWORD_SECRET_NAME")),
-		Port:                 envOr("PORT", "8080"),
-		GRPCPort:             envOr("GRPC_PORT", "50051"),
-		HorizonURL:           strings.TrimRight(envOr("HORIZON_URL", preset.HorizonURL), "/"),
-		HorizonCheckURL:      strings.TrimRight(os.Getenv("HORIZON_CHECK_URL"), "/"),
-		NetworkPassphrase:    envOr("STELLAR_NETWORK_PASSPHRASE", preset.Passphrase),
-		CoverageLedgerID:     os.Getenv("COVERAGE_LEDGER_ID"),
-		ReporterRegistryID:   os.Getenv("REPORTER_REGISTRY_ID"),
-		SecretsProvider:      strings.ToLower(strings.TrimSpace(envOr("SECRETS_PROVIDER", secrets.Env))),
-		PosterSecret:         posterSecret,
-		PosterSecretName:     strings.TrimSpace(os.Getenv("SUPPLY_POSTER_SECRET_NAME")),
-		WebhookAdminToken:    os.Getenv("WEBHOOK_ADMIN_TOKEN"),
-		WebhookEncryptionKey: os.Getenv("WEBHOOK_ENCRYPTION_KEY"),
-		WebhookSigningSecret: os.Getenv("WEBHOOK_SIGNING_SECRET"),
-		SlackWebhookURL:      os.Getenv("SLACK_WEBHOOK_URL"),
-		DiscordWebhookURL:    os.Getenv("DISCORD_WEBHOOK_URL"),
-		LogLevel:             strings.ToLower(levels.Default),
-		LogLevelAPI:          levels.API,
-		LogLevelWorker:       levels.Worker,
-		LogLevelIngest:       levels.Ingest,
-		Environment:          strings.ToLower(envOr("ENVIRONMENT", envOr("APP_ENV", "development"))),
-		KeepAwakeURL:         keepAwakeURL(os.Getenv("KEEP_AWAKE_URL"), os.Getenv("RENDER_EXTERNAL_URL")),
-		RedisURL:             strings.TrimSpace(os.Getenv("REDIS_URL")),
+		Network:                         primaryNetwork,
+		Networks:                        networks,
+		DatabaseURL:                     os.Getenv("DATABASE_URL"),
+		DatabaseReadReplicaURL:          os.Getenv("DATABASE_READ_REPLICA_URL"),
+		DatabasePasswordName:            strings.TrimSpace(os.Getenv("DATABASE_PASSWORD_SECRET_NAME")),
+		DatabaseReadReplicaPasswordName: strings.TrimSpace(os.Getenv("DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME")),
+		Port:                            envOr("PORT", "8080"),
+		GRPCPort:                        envOr("GRPC_PORT", "50051"),
+		HorizonURL:                      strings.TrimRight(envOr("HORIZON_URL", preset.HorizonURL), "/"),
+		HorizonCheckURL:                 strings.TrimRight(os.Getenv("HORIZON_CHECK_URL"), "/"),
+		NetworkPassphrase:               envOr("STELLAR_NETWORK_PASSPHRASE", preset.Passphrase),
+		CoverageLedgerID:                os.Getenv("COVERAGE_LEDGER_ID"),
+		ReporterRegistryID:              os.Getenv("REPORTER_REGISTRY_ID"),
+		SecretsProvider:                 strings.ToLower(strings.TrimSpace(envOr("SECRETS_PROVIDER", secrets.Env))),
+		PosterSecret:                    posterSecret,
+		PosterSecretName:                strings.TrimSpace(os.Getenv("SUPPLY_POSTER_SECRET_NAME")),
+		WebhookAdminToken:               os.Getenv("WEBHOOK_ADMIN_TOKEN"),
+		WebhookEncryptionKey:            os.Getenv("WEBHOOK_ENCRYPTION_KEY"),
+		WebhookSigningSecret:            os.Getenv("WEBHOOK_SIGNING_SECRET"),
+		SlackWebhookURL:                 os.Getenv("SLACK_WEBHOOK_URL"),
+		DiscordWebhookURL:               os.Getenv("DISCORD_WEBHOOK_URL"),
+		LogLevel:                        strings.ToLower(levels.Default),
+		LogLevelAPI:                     levels.API,
+		LogLevelWorker:                  levels.Worker,
+		LogLevelIngest:                  levels.Ingest,
+		Environment:                     strings.ToLower(envOr("ENVIRONMENT", envOr("APP_ENV", "development"))),
+		KeepAwakeURL:                    keepAwakeURL(os.Getenv("KEEP_AWAKE_URL"), os.Getenv("RENDER_EXTERNAL_URL")),
+		RedisURL:                        strings.TrimSpace(os.Getenv("REDIS_URL")),
 	}
 
 	var i int
@@ -392,6 +399,16 @@ func Validate() (Config, Report) {
 	i = rep.add("DATABASE_URL", "Postgres URL", c.DatabaseURL, true, true)
 	if c.DatabaseURL == "" {
 		rep.fail(i, errors.New("DATABASE_URL is required"))
+	}
+	i = rep.add("DATABASE_READ_REPLICA_URL", "optional Postgres URL; empty keeps API reads on primary", c.DatabaseReadReplicaURL, false, true)
+	if c.DatabaseReadReplicaURL != "" {
+		if err := validatePostgresURL(c.DatabaseReadReplicaURL); err != nil {
+			rep.fail(i, fmt.Errorf("DATABASE_READ_REPLICA_URL: %w", err))
+		}
+	}
+	i = rep.add("DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME", "string; defaults to DATABASE_PASSWORD_SECRET_NAME", c.DatabaseReadReplicaPasswordName, false, false)
+	if c.DatabaseReadReplicaPasswordName != "" && c.DatabaseReadReplicaURL == "" {
+		rep.fail(i, errors.New("requires DATABASE_READ_REPLICA_URL"))
 	}
 
 	i = rep.add("PORT", "port (1-65535)", c.Port, false, false)
@@ -934,6 +951,14 @@ func (c *Config) ResolveSecrets(ctx context.Context, p secrets.Provider) error {
 			c.DatabasePassword = v
 		}
 	}
+	if c.DatabaseReadReplicaPasswordName != "" {
+		v, err := p.Get(ctx, c.DatabaseReadReplicaPasswordName)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME %q: %w", c.DatabaseReadReplicaPasswordName, err))
+		} else {
+			c.DatabaseReadReplicaPassword = v
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -945,6 +970,8 @@ func (c Config) LogValue() slog.Value {
 		slog.String("secrets_provider", c.SecretsProvider),
 		slog.Bool("poster_secret_set", c.PosterSecret != ""),
 		slog.Bool("database_password_set", c.DatabasePassword != ""),
+		slog.Bool("database_read_replica_url_set", c.DatabaseReadReplicaURL != ""),
+		slog.Bool("database_read_replica_password_set", c.DatabaseReadReplicaPassword != ""),
 	)
 }
 
@@ -956,6 +983,20 @@ func validateURL(raw string) error {
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return errors.New("must be an absolute http:// or https:// URL")
+	}
+	if u.Host == "" {
+		return errors.New("must include a host")
+	}
+	return nil
+}
+
+func validatePostgresURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("not a valid URL: %w", err)
+	}
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return errors.New("must use the postgres:// or postgresql:// scheme")
 	}
 	if u.Host == "" {
 		return errors.New("must include a host")
@@ -1012,11 +1053,20 @@ type configWithoutSecret Config
 
 // redact replaces each non-empty backend credential with a placeholder.
 func (c Config) redact() Config {
+	if c.DatabaseURL != "" {
+		c.DatabaseURL = "[REDACTED]"
+	}
+	if c.DatabaseReadReplicaURL != "" {
+		c.DatabaseReadReplicaURL = "[REDACTED]"
+	}
 	if c.PosterSecret != "" {
 		c.PosterSecret = "[REDACTED]"
 	}
 	if c.DatabasePassword != "" {
 		c.DatabasePassword = "[REDACTED]"
+	}
+	if c.DatabaseReadReplicaPassword != "" {
+		c.DatabaseReadReplicaPassword = "[REDACTED]"
 	}
 	return c
 }

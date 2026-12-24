@@ -166,6 +166,24 @@ func OpenWithOptions(ctx context.Context, url, password string, opts OpenOptions
 	return &Store{pool: pool}, nil
 }
 
+// OpenReadReplica connects to a replica without running migrations. The caller
+// is responsible for using this store only for reads.
+func OpenReadReplica(ctx context.Context, url, password string) (*Store, error) {
+	cfg, err := poolConfig(url, password)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("connect: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping: %w", err)
+	}
+	return &Store{pool: pool}, nil
+}
+
 // poolConfig parses DATABASE_URL and applies the secrets-backend password, if
 // any, before the pool connects.
 func poolConfig(url, password string) (*pgxpool.Config, error) {
@@ -2292,6 +2310,33 @@ func (s *Store) TryPostLock(ctx context.Context) (func(), error) {
 		conn.Release()
 	}
 	return unlock, nil
+}
+
+// TryIngestStreamLock acquires a Postgres session-level advisory lock keyed by
+// name, so that only one ingest worker runs a given cursor stream at a time.
+// It returns an unlock function, whether the lock was acquired, and any error.
+// When acquired is false the caller already holds no lock and should skip this
+// tick for that stream.
+func (s *Store) TryIngestStreamLock(ctx context.Context, name string) (func(), bool, error) {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("acquire connection for ingest stream lock: %w", err)
+	}
+	var acquired bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, name).Scan(&acquired); err != nil {
+		conn.Release()
+		return nil, false, fmt.Errorf("pg_try_advisory_lock: %w", err)
+	}
+	if !acquired {
+		conn.Release()
+		return nil, false, nil
+	}
+	unlock := func() {
+		unlockCtx := context.Background()
+		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, name)
+		conn.Release()
+	}
+	return unlock, true, nil
 }
 
 // ---- reconciliation -------------------------------------------------------

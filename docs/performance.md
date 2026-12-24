@@ -57,6 +57,10 @@ A page that carries no events skips the rebuild.
   others in `STELLAR_RPC_URLS`: ingestion fails over to them, it does not spread
   load across them. RPC keeps about seven days of events, so a lag that only
   grows ends in lost events.
+- **Database backpressure.** Before requesting each event page, the ingester
+  waits while every primary-pool connection is in use. This keeps RPC fetching
+  paced by database capacity instead of buffering pages in memory; cancellation
+  and shutdown interrupt the wait.
 - **`RECONCILE_INTERVAL` (15m)** reads the supply and every tier's report of
   each asset from the contract, one call at a time. With hundreds of assets,
   raise it so a pass ends well before the next is due.
@@ -66,12 +70,14 @@ A page that carries no events skips the rebuild.
 - **Keep it close.** Every event takes several round trips inside one
   transaction, so network latency is multiplied by hundreds on a full page. Run
   Postgres in the same region, on the private network.
-- **Connections.** The pool holds the larger of 4 and the number of CPUs by
-  default; set `DATABASE_POOL_MAX_CONNS` to size it (0 keeps the default). API
-  requests and jobs share it. If requests queue while Postgres is idle, raise
-  it, for example `DATABASE_POOL_MAX_CONNS=20`. `DATABASE_POOL_MAX_CONN_IDLE_TIME`
-  (default `30m`) controls how long an idle connection is kept. The total over
-  all instances must stay below the server's `max_connections`.
+- **Connections.** The pool holds the larger of 4 and the number of CPUs. API
+  requests and jobs share it. If requests queue while Postgres is idle, raise it
+  in the URL: `DATABASE_URL=postgres://…/plimsoll?pool_max_conns=20`. The total
+  over all instances must stay below the server's `max_connections`.
+- **Read replica.** Set `DATABASE_READ_REPLICA_URL` to move REST and GraphQL
+  reads to a replica while writes and workers stay on primary. Reads do not
+  fall back to primary, so the replica must be available and sufficiently
+  caught up for the freshness your clients need.
 - **`RETENTION_DAYS` (365)** is the most effective setting once history is
   large, because it bounds what each view rebuild reads. The nightly job deletes
   old supply snapshots, reserve reports and their breakdowns **permanently**;

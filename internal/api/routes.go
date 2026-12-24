@@ -260,6 +260,229 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/succession",
+			Handle:  (*Server).assetSuccession,
+			Doc: `
+summary: Follow an asset's alias chain to the asset that replaced it
+description: >-
+  Follows asset_aliased registrations from the asset to the first asset with
+  no alias. The contract itself follows one alias, so contract_resolves_to is
+  the asset coverage() reads for this one on chain; canonical is where the
+  whole chain ends. A chain that loops back on itself, or is longer than
+  max_hops, has no canonical asset. predecessors lists the assets that name
+  this one as their successor, newest first.
+operationId: getAssetSuccession
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - name: max_hops
+    in: query
+    required: false
+    description: Most aliases to follow (1-64)
+    schema:
+      type: integer
+      minimum: 1
+      maximum: 64
+      default: 16
+responses:
+  '200':
+    description: The asset's succession chain
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/Succession'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    $ref: '#/components/responses/AssetNotFound'
+  '501':
+    description: The configured store does not index asset succession
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/assets/frozen",
+			Handle:  (*Server).frozenAssets,
+			Doc: `
+summary: List assets currently frozen on chain
+description: >-
+  Assets the coverage ledger refuses new reports for (asset_frozen without a
+  later asset_unfrozen), most recently frozen first. successor is the asset's
+  registered alias, if any. X-Total-Count is the number of frozen assets.
+operationId: listFrozenAssets
+parameters:
+  - $ref: '#/components/parameters/Limit'
+  - name: offset
+    in: query
+    required: false
+    description: Number of rows to skip
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
+responses:
+  '200':
+    description: One page of frozen assets
+    headers:
+      X-Total-Count:
+        description: Number of frozen assets
+        schema:
+          type: integer
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            frozen_assets:
+              type: array
+              items:
+                $ref: '#/components/schemas/FrozenAsset'
+            next_offset:
+              type: integer
+              description: Offset of the next page; absent on the last page
+          required:
+            - frozen_assets
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '501':
+    description: The configured store does not index asset freezes
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/tags",
+			Handle:  (*Server).assetTags,
+			Doc: `
+summary: Get an asset's on-chain tags
+operationId: getAssetTags
+parameters:
+  - $ref: '#/components/parameters/SAC'
+responses:
+  '200':
+    description: The asset's current tags in name order; empty when it has none
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            sac:
+              type: string
+            tags:
+              type: array
+              items:
+                type: string
+          required:
+            - sac
+            - tags
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    $ref: '#/components/responses/AssetNotFound'
+  '501':
+    description: The configured store does not index asset tags
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/tags",
+			Handle:  (*Server).listTags,
+			Doc: `
+summary: List the asset tags in use
+description: Every tag at least one asset carries, most used first.
+operationId: listTags
+responses:
+  '200':
+    description: Tags and their asset counts
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            tags:
+              type: array
+              items:
+                $ref: '#/components/schemas/TagCount'
+          required:
+            - tags
+  '501':
+    description: The configured store does not index asset tags
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/tags/{tag}/assets",
+			Handle:  (*Server).tagAssets,
+			Doc: `
+summary: List the assets carrying a tag
+description: >-
+  Assets whose current on-chain tag set includes the tag, by asset code. Tags
+  are case-sensitive Soroban symbols. X-Total-Count is the number of assets
+  carrying the tag.
+operationId: listAssetsByTag
+parameters:
+  - name: tag
+    in: path
+    required: true
+    schema:
+      type: string
+      pattern: '^[A-Za-z0-9_]{1,32}$'
+      example: stablecoin
+  - $ref: '#/components/parameters/Limit'
+  - name: offset
+    in: query
+    required: false
+    description: Number of rows to skip
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
+responses:
+  '200':
+    description: One page of tagged assets
+    headers:
+      X-Total-Count:
+        description: Number of assets carrying the tag
+        schema:
+          type: integer
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            tag:
+              type: string
+            assets:
+              type: array
+              items:
+                $ref: '#/components/schemas/TaggedAsset'
+            next_offset:
+              type: integer
+              description: Offset of the next page; absent on the last page
+          required:
+            - tag
+            - assets
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '501':
+    description: The configured store does not index asset tags
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/assets",
 			Handle:  (*Server).listAssets,
 			Doc: `

@@ -71,4 +71,13 @@ INSERT INTO materialized_view_refreshes (view_name, is_concurrent, triggered_by,
     VALUES ('latest_coverage', true, 'api', '2026-10-02T05:00:00Z', 42);
 INSERT INTO webhook_delivery_queue (url, payload, next_retry_at) VALUES ('https://receiver.example/a', '{}', '2026-10-02T06:00:00Z');
 
+INSERT INTO asset_aliases (old_sac, new_sac, aliased_ledger, aliased_at, tx_hash, event_id) VALUES
+    ('CSAC1', 'CSAC2', 110, '2026-10-02T01:00:00Z', 'alias-tx-1', 'seed-alias-1');
+INSERT INTO asset_freezes (sac, frozen, reason, frozen_by, frozen_ledger, frozen_at, frozen_tx_hash, event_id) VALUES
+    ('CSAC1', true, 'migrated', 'GADMIN', 111, '2026-10-02T02:00:00Z', 'freeze-tx-1', 'seed-freeze-1');
+INSERT INTO asset_tags (sac, tags, updated_ledger, updated_at, event_id) VALUES
+    ('CSAC1', ARRAY['stablecoin', 'fiat'], 112, '2026-10-02T03:00:00Z', 'seed-tags-1');
+INSERT INTO anomaly_email_runs (window_end, window_start, status, attempts, locked_until, provider, recipients, anomalies, message_id, started_at, finished_at) VALUES
+    ('2026-10-02T08:00:00Z', '2026-10-01T08:00:00Z', 'sent', 1, '2026-10-02T08:05:00Z', 'sendgrid', 2, 3, 'msg-1', '2026-10-02T08:00:01Z', '2026-10-02T08:00:03Z');
+
 REFRESH MATERIALIZED VIEW latest_coverage;

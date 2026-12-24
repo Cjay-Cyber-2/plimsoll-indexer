@@ -2558,9 +2558,11 @@ summary: Register a coverage-threshold webhook
 description: >-
   Requires Authorization: Bearer <WEBHOOK_ADMIN_TOKEN>. When the
   asset's coverage falls below min_bps, using reports of at least
-  min_tier, the indexer POSTs JSON to url with
+  min_tier,   the indexer POSTs JSON to url with
   X-Plimsoll-Signature: sha256=<hex HMAC-SHA256 of the body keyed with
-  WEBHOOK_SIGNING_SECRET> and X-Plimsoll-Delivery: <delivery id>.
+  WEBHOOK_SIGNING_SECRET>, X-Plimsoll-Signature-256, X-Plimsoll-Timestamp
+  and X-Plimsoll-Signature-V1 (HMAC over <timestamp>.<body>) and
+  X-Plimsoll-Delivery: <delivery id>.
   One alert is sent per crossing, re-armed when coverage recovers;
   failed deliveries are retried with exponential backoff, at most five
   attempts in total.

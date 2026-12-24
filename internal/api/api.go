@@ -184,6 +184,13 @@ type Server struct {
 	// request. Nil disables rate limiting.
 	RateLimit *RateLimiter
 
+	// MaxRequestBodyBytes caps the size of every request body. Zero disables
+	// the limit.
+	MaxRequestBodyBytes int64
+	// Cache, when set, caches successful GET responses per route pattern
+	// using the cache's configured TTLs.
+	Cache *ResponseCache
+
 	// Gauges are the figures the workers publish, such as RPC ledger drift.
 	// Metrics is the ingest, poster and request instrumentation METRICS_ENABLED
 	// turns on. /metrics serves whichever are set and answers 404 with neither.
@@ -240,6 +247,9 @@ func (s *Server) Handler() http.Handler {
 		var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rt.Handle(s, w, r)
 		})
+		if s.Cache != nil {
+			handler = s.Cache.Handler(rt.Pattern, handler)
+		}
 		if rt.Premium && s.APIKeyAuthEnabled {
 			handler = APIKeyMiddleware(s.APIKeyValidator, s.Log, handler)
 		}
@@ -257,6 +267,9 @@ func (s *Server) Handler() http.Handler {
 	// Request metrics wrap the mux directly: the mux sets the matched pattern
 	// on the request it is given, which is what they are labelled with.
 	var h http.Handler = mux
+	if s.MaxRequestBodyBytes > 0 {
+		h = s.limitRequestBody(h)
+	}
 	if s.Metrics != nil {
 		h = s.Metrics.Middleware(h)
 	}
@@ -264,6 +277,25 @@ func (s *Server) Handler() http.Handler {
 		h = s.RateLimit.Middleware(h)
 	}
 	return s.compress(s.cors(errorEnvelope(h)))
+}
+
+func (s *Server) limitRequestBody(next http.Handler) http.Handler {
+	limit := s.MaxRequestBodyBytes
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil && r.ContentLength > limit {
+			writeError(w, http.StatusRequestEntityTooLarge, codePayloadTooLarge, "request body is too large")
+			return
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func bodyTooLarge(err error) bool {
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr)
 }
 
 func deprecatedV1(next http.Handler) http.Handler {
@@ -1807,6 +1839,10 @@ func (s *Server) suspendReporter(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<10)
 	var req suspendReporterRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if bodyTooLarge(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, codePayloadTooLarge, "request body is too large")
+			return
+		}
 		writeError(w, http.StatusBadRequest, codeInvalidBody,
 			"body must be a JSON object with suspended_until")
 		return
@@ -2295,6 +2331,10 @@ func (s *Server) createCoverageWebhook(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req coverageWebhookRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if bodyTooLarge(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, codePayloadTooLarge, "request body is too large")
+			return
+		}
 		writeError(w, http.StatusBadRequest, codeInvalidBody, "body must be a JSON object")
 		return
 	}
@@ -3061,6 +3101,7 @@ const (
 	codeInvalidCovered                = "invalid_covered"
 	codeInvalidIncludeDeleted         = "invalid_include_deleted"
 	codeRateLimited                   = "rate_limited"
+	codePayloadTooLarge               = "payload_too_large"
 )
 
 func parseMinBps(w http.ResponseWriter, r *http.Request) (uint32, bool) {

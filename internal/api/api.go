@@ -78,6 +78,8 @@ type Reader interface {
 	Breakdown(ctx context.Context, hash string) ([]byte, error)
 	Attestation(ctx context.Context, sac string) (store.Attestation, error)
 	AuditHistory(ctx context.Context, sac string, after *store.AuditCursor, limit int) ([]store.AuditEvent, error)
+	// ListAuditTrail backs /v1/admin/audit-trail.
+	ListAuditTrail(ctx context.Context, filter store.AuditFilter) ([]store.AuditEntry, error)
 	Progress(ctx context.Context, name string) (store.Progress, error)
 	// EventsSince backs Last-Event-ID resume from stored events.
 	EventsSince(ctx context.Context, after string, limit int) ([]any, error)
@@ -674,8 +676,23 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) openAPI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/yaml")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(openAPISpec)
+}
+
+func (s *Server) openAPIJSON(w http.ResponseWriter, _ *http.Request) {
+	spec, err := OpenAPIDocumentJSON()
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(spec)
 }
 
 const swaggerUIHTML = `<!DOCTYPE html>
@@ -694,6 +711,7 @@ const swaggerUIHTML = `<!DOCTYPE html>
     window.ui = SwaggerUIBundle({
       url: '/openapi.yaml',
       dom_id: '#swagger-ui',
+      persistAuthorization: true,
     });
   };
 </script>
@@ -708,6 +726,8 @@ const swaggerUIHTML = `<!DOCTYPE html>
 // @Router /docs [get]
 func (s *Server) docsUI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(swaggerUIHTML))
 }
@@ -1917,7 +1937,7 @@ func (s *Server) suspendReporter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	until = until.UTC()
-	if err := s.ReporterSuspensions.SuspendReporter(r.Context(), address, until); err != nil {
+	if err := s.ReporterSuspensions.SuspendReporter(store.WithAuditActor(r.Context(), "admin"), address, until); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, codeReporterNotFound, "active reporter not found")
 			return
@@ -2118,10 +2138,15 @@ func (s *Server) createWebhook(w http.ResponseWriter, r *http.Request) {
 	if !s.webhookConfigured(w) {
 		return
 	}
-	ownerKeyHash, _, ok := s.authorizeWebhookAPIKey(w, r)
+	ownerKeyHash, isAdmin, ok := s.authorizeWebhookAPIKey(w, r)
 	if !ok {
 		return
 	}
+	actor := ownerKeyHash
+	if isAdmin {
+		actor = "admin"
+	}
+	r = r.WithContext(store.WithAuditActor(r.Context(), actor))
 	body, err := io.ReadAll(io.LimitReader(r.Body, 4097))
 	if err != nil || len(body) > 4096 {
 		writeError(w, http.StatusBadRequest, codeInvalidBody, "request body must be valid JSON under 4KB")
@@ -2284,7 +2309,11 @@ func (s *Server) deleteWebhook(w http.ResponseWriter, r *http.Request) {
 			"webhook id must be a positive integer", map[string]any{"id": r.PathValue("id")})
 		return
 	}
-	err = s.WebhookStore.DeleteWebhook(r.Context(), id, ownerKeyHash, isAdmin)
+	actor := ownerKeyHash
+	if isAdmin {
+		actor = "admin"
+	}
+	err = s.WebhookStore.DeleteWebhook(store.WithAuditActor(r.Context(), actor), id, ownerKeyHash, isAdmin)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, codeWebhookNotFound, "webhook not found")
 		return
@@ -2394,7 +2423,7 @@ func (s *Server) createCoverageWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, code, msg)
 		return
 	}
-	wh, err := s.CoverageWebhooks.CreateCoverageWebhook(r.Context(), coverage.Webhook{
+	wh, err := s.CoverageWebhooks.CreateCoverageWebhook(store.WithAuditActor(r.Context(), "admin"), coverage.Webhook{
 		URL: req.URL, SAC: req.SAC, MinBps: req.MinBps, MinTier: req.MinTier,
 	})
 	if err != nil {
@@ -2414,7 +2443,7 @@ func (s *Server) deleteCoverageWebhook(w http.ResponseWriter, r *http.Request) {
 			"webhook id must be a positive integer", map[string]any{"id": r.PathValue("id")})
 		return
 	}
-	err = s.CoverageWebhooks.DeleteCoverageWebhook(r.Context(), id)
+	err = s.CoverageWebhooks.DeleteCoverageWebhook(store.WithAuditActor(r.Context(), "admin"), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, codeWebhookNotFound, "webhook not found")
 		return

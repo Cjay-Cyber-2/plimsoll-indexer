@@ -69,6 +69,7 @@ type fake struct {
 	vaults             map[string]coverage.Vault
 	tomlSnapshots      map[string]coverage.IssuerTomlSnapshot
 	audit              []store.AuditEvent
+	auditTrail         []store.AuditEntry
 	stakes             map[string][]coverage.ReporterStake
 	tierReports        map[string][]coverage.ReporterTierReports
 	diversity          map[string]*coverage.Diversity
@@ -484,6 +485,32 @@ func (f *fake) AuditHistory(_ context.Context, sac string, after *store.AuditCur
 	}
 	if len(out) > limit {
 		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (f *fake) ListAuditTrail(_ context.Context, filter store.AuditFilter) ([]store.AuditEntry, error) {
+	var out []store.AuditEntry
+	for _, e := range f.auditTrail {
+		if filter.Actor != "" && e.Actor != filter.Actor {
+			continue
+		}
+		if filter.Action != "" && e.Action != filter.Action {
+			continue
+		}
+		if filter.EntityType != "" && e.EntityType != filter.EntityType {
+			continue
+		}
+		if filter.EntityID != "" && e.EntityID != filter.EntityID {
+			continue
+		}
+		if filter.AfterID > 0 && e.ID >= filter.AfterID {
+			continue
+		}
+		out = append(out, e)
+		if filter.Limit > 0 && len(out) == filter.Limit {
+			break
+		}
 	}
 	return out, nil
 }
@@ -2093,6 +2120,47 @@ func TestDocsUI(t *testing.T) {
 		if !strings.Contains(string(body), "swagger-ui") || !strings.Contains(string(body), "/openapi.yaml") {
 			t.Fatalf("%s expected Swagger UI referencing /openapi.yaml, got: %s", path, string(body))
 		}
+	}
+}
+
+func TestOpenAPIJSONEndpointAndDocsHeaders(t *testing.T) {
+	srv := server()
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/openapi.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/openapi.json status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("/openapi.json Content-Type = %q, want application/json", ct)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("/openapi.json Cache-Control = %q, want no-cache", got)
+	}
+	var doc struct {
+		Paths map[string]any `json:"paths"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		t.Fatalf("/openapi.json is not valid JSON: %v", err)
+	}
+	if _, ok := doc.Paths["/v1/assets"]; !ok {
+		t.Fatalf("/openapi.json has no /v1/assets path: %v", doc.Paths["/v1/assets"])
+	}
+
+	docs, err := http.Get(srv.URL + "/docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs.Body.Close()
+	if got := docs.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("/docs X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := docs.Header.Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("/docs Cache-Control = %q, want no-cache", got)
 	}
 }
 

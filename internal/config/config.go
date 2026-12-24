@@ -72,6 +72,13 @@ type Config struct {
 	// DatabasePoolMaxConnIdleTime is how long a connection may sit idle before
 	// the pool closes it. Zero keeps the pgxpool default (30m).
 	DatabasePoolMaxConnIdleTime time.Duration
+	// DatabaseConnectRetries is how many times the service tries to connect to
+	// Postgres at startup before giving up. The wait doubles between tries.
+	DatabaseConnectRetries int
+	// DatabaseRetryBaseDelay is the wait before the second connection attempt.
+	DatabaseRetryBaseDelay time.Duration
+	// DatabaseRetryMaxDelay caps the exponential wait between attempts.
+	DatabaseRetryMaxDelay time.Duration
 	// DatabaseAutoMigrate applies pending schema migrations when the service
 	// starts. Disable it when migrations are applied by a separate step.
 	DatabaseAutoMigrate bool
@@ -579,6 +586,33 @@ func Validate() (Config, Report) {
 		rep.fail(i, fmt.Errorf("DATABASE_POOL_MAX_CONN_IDLE_TIME %q is not a non-negative duration (e.g. 30m, 1h)", idleValue))
 	} else {
 		c.DatabasePoolMaxConnIdleTime = idle
+	}
+
+	retriesValue := envOr("DATABASE_CONNECT_RETRIES", "5")
+	i = rep.add("DATABASE_CONNECT_RETRIES", "non-negative integer", retriesValue, false, false)
+	retries, err := strconv.Atoi(retriesValue)
+	if err != nil || retries < 0 {
+		rep.fail(i, fmt.Errorf("DATABASE_CONNECT_RETRIES must be a non-negative integer, got %q", retriesValue))
+	} else {
+		c.DatabaseConnectRetries = retries
+	}
+
+	retryBaseValue := envOr("DATABASE_RETRY_BASE_DELAY", "200ms")
+	i = rep.add("DATABASE_RETRY_BASE_DELAY", "non-negative duration", retryBaseValue, false, false)
+	retryBase, err := time.ParseDuration(retryBaseValue)
+	if err != nil || retryBase < 0 {
+		rep.fail(i, fmt.Errorf("DATABASE_RETRY_BASE_DELAY %q is not a non-negative duration (e.g. 200ms, 1s)", retryBaseValue))
+	} else {
+		c.DatabaseRetryBaseDelay = retryBase
+	}
+
+	retryMaxValue := envOr("DATABASE_RETRY_MAX_DELAY", "5s")
+	i = rep.add("DATABASE_RETRY_MAX_DELAY", "non-negative duration", retryMaxValue, false, false)
+	retryMax, err := time.ParseDuration(retryMaxValue)
+	if err != nil || retryMax < 0 {
+		rep.fail(i, fmt.Errorf("DATABASE_RETRY_MAX_DELAY %q is not a non-negative duration (e.g. 5s, 30s)", retryMaxValue))
+	} else {
+		c.DatabaseRetryMaxDelay = retryMax
 	}
 
 	archiveRetentionValue := envOr("ARCHIVE_RETENTION_DAYS", "0")

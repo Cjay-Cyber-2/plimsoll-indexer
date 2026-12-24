@@ -38,6 +38,11 @@ var ErrWebhookLimit = errors.New("webhook endpoint limit reached")
 type Store struct {
 	pool *pgxpool.Pool
 
+	// retryPolicy governs retries of operations that fail with a lost or
+	// refused database connection. Open fills it from OpenOptions; a Store
+	// built directly keeps the defaults.
+	retryPolicy RetryPolicy
+
 	// Publisher receives events newly written by ApplyEvents, after the
 	// transaction that stored them commits, so live API streams see data that
 	// is already readable through the REST endpoints. Nil publishes nothing.
@@ -127,6 +132,25 @@ type OpenOptions struct {
 	// SkipMigrations leaves the schema untouched instead of applying pending
 	// migrations before returning the store.
 	SkipMigrations bool
+	// ConnectAttempts is how many times Open tries to connect and ping before
+	// returning an error. Zero uses DefaultRetryAttempts.
+	ConnectAttempts int
+	// RetryBaseDelay is the wait before the second connection attempt. It
+	// doubles after each failure, up to RetryMaxDelay. Zero uses
+	// DefaultRetryBaseDelay.
+	RetryBaseDelay time.Duration
+	// RetryMaxDelay caps the exponential wait between connection attempts.
+	// Zero uses DefaultRetryMaxDelay.
+	RetryMaxDelay time.Duration
+}
+
+// RetryPolicy returns the connection retry policy described by opts.
+func (opts OpenOptions) RetryPolicy() RetryPolicy {
+	return RetryPolicy{
+		Attempts:  opts.ConnectAttempts,
+		BaseDelay: opts.RetryBaseDelay,
+		MaxDelay:  opts.RetryMaxDelay,
+	}.Normalize()
 }
 
 // Open connects to the database and brings its schema up to date by applying
@@ -149,39 +173,63 @@ func OpenWithOptions(ctx context.Context, url, password string, opts OpenOptions
 	if err != nil {
 		return nil, err
 	}
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		return nil, fmt.Errorf("connect: %w", err)
-	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("ping: %w", err)
-	}
-	if !opts.SkipMigrations {
-		if err := migrate(ctx, pool, migrationsFS()); err != nil {
-			pool.Close()
-			return nil, fmt.Errorf("migrate schema: %w", err)
+	policy := opts.RetryPolicy()
+	var pool *pgxpool.Pool
+	err = Retry(ctx, policy, func() error {
+		p, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			return fmt.Errorf("connect: %w", err)
 		}
+		if err := p.Ping(ctx); err != nil {
+			p.Close()
+			return fmt.Errorf("ping: %w", err)
+		}
+		if !opts.SkipMigrations {
+			if err := migrate(ctx, p, migrationsFS()); err != nil {
+				p.Close()
+				return fmt.Errorf("migrate schema: %w", err)
+			}
+		}
+		pool = p
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return &Store{pool: pool}, nil
+	return &Store{pool: pool, retryPolicy: policy}, nil
 }
 
 // OpenReadReplica connects to a replica without running migrations. The caller
 // is responsible for using this store only for reads.
 func OpenReadReplica(ctx context.Context, url, password string) (*Store, error) {
-	cfg, err := poolConfig(url, password)
+	return OpenReadReplicaWithOptions(ctx, url, password, OpenOptions{})
+}
+
+// OpenReadReplicaWithOptions is OpenReadReplica with an explicit connection
+// retry policy. Migrations never run on a replica.
+func OpenReadReplicaWithOptions(ctx context.Context, url, password string, opts OpenOptions) (*Store, error) {
+	cfg, err := poolConfigWithOptions(url, password, opts)
 	if err != nil {
 		return nil, err
 	}
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	policy := opts.RetryPolicy()
+	var pool *pgxpool.Pool
+	err = Retry(ctx, policy, func() error {
+		p, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			return fmt.Errorf("connect: %w", err)
+		}
+		if err := p.Ping(ctx); err != nil {
+			p.Close()
+			return fmt.Errorf("ping: %w", err)
+		}
+		pool = p
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("connect: %w", err)
+		return nil, err
 	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("ping: %w", err)
-	}
-	return &Store{pool: pool}, nil
+	return &Store{pool: pool, retryPolicy: policy}, nil
 }
 
 // poolConfig parses DATABASE_URL and applies the secrets-backend password, if
@@ -223,7 +271,12 @@ func (s *Store) Close() { s.pool.Close() }
 
 func (s *Store) Ping(ctx context.Context) error {
 	defer measureQuery("ping")()
-	return s.pool.Ping(ctx)
+	return Retry(ctx, s.retryPolicy, func() error {
+		if err := s.pool.Ping(ctx); err != nil {
+			return fmt.Errorf("ping: %w", err)
+		}
+		return nil
+	})
 }
 
 // ---- ingest cursor --------------------------------------------------------

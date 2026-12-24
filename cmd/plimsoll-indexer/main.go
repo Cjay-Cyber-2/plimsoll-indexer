@@ -198,6 +198,9 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		MaxConns:        cfg.DatabasePoolMaxConns,
 		MaxConnIdleTime: cfg.DatabasePoolMaxConnIdleTime,
 		SkipMigrations:  !cfg.DatabaseAutoMigrate,
+		ConnectAttempts: cfg.DatabaseConnectRetries,
+		RetryBaseDelay:  cfg.DatabaseRetryBaseDelay,
+		RetryMaxDelay:   cfg.DatabaseRetryMaxDelay,
 	})
 	if err != nil {
 		return err
@@ -209,7 +212,13 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		if replicaPassword == "" {
 			replicaPassword = cfg.DatabasePassword
 		}
-		replica, err := store.OpenReadReplica(ctx, cfg.DatabaseReadReplicaURL, replicaPassword)
+		replica, err := store.OpenReadReplicaWithOptions(ctx, cfg.DatabaseReadReplicaURL, replicaPassword, store.OpenOptions{
+			MaxConns:        cfg.DatabasePoolMaxConns,
+			MaxConnIdleTime: cfg.DatabasePoolMaxConnIdleTime,
+			ConnectAttempts: cfg.DatabaseConnectRetries,
+			RetryBaseDelay:  cfg.DatabaseRetryBaseDelay,
+			RetryMaxDelay:   cfg.DatabaseRetryMaxDelay,
+		})
 		if err != nil {
 			return fmt.Errorf("open database read replica: %w", err)
 		}

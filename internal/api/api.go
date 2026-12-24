@@ -705,14 +705,44 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	cursor, ok := parseAssetCursor(w, r)
+	if !rejectMixedPagination(w, r) {
+		return
+	}
+	offsetMode := r.URL.Query().Has("offset")
+	offset := 0
+	if offsetMode {
+		offset, ok = parseOffset(w, r)
+		if !ok {
+			return
+		}
+	}
+	cursor, cursorOffset, ok := parseAssetPaginationCursor(w, r)
 	if !ok {
+		return
+	}
+	if cursorOffset != nil {
+		offsetMode = true
+		offset = *cursorOffset
+	}
+	if offsetMode && cursor != nil {
+		writeErrorDetails(w, http.StatusBadRequest, codeInvalidPagination,
+			"use either cursor or offset, not both",
+			map[string]any{"parameters": []string{"cursor", "offset"}})
 		return
 	}
 
 	var assets []coverage.Asset
 	var err error
-	if pageStore, ok := s.Store.(assetPageReader); ok {
+	var nextOffset *int
+	if offsetMode {
+		all, listErr := s.Store.ListAssets(r.Context())
+		if listErr != nil {
+			err = listErr
+		} else {
+			sortAssets(all)
+			assets, nextOffset = pageOf(all, limit, offset)
+		}
+	} else if pageStore, ok := s.Store.(assetPageReader); ok {
 		afterCode, afterIssuer := "", ""
 		if cursor != nil {
 			afterCode, afterIssuer = cursor.Code, cursor.Issuer
@@ -748,9 +778,12 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	hasNext := len(assets) > limit
-	if hasNext {
-		assets = assets[:limit]
+	hasNext := false
+	if !offsetMode {
+		hasNext = len(assets) > limit
+		if hasNext {
+			assets = assets[:limit]
+		}
 	}
 	sacs := make([]string, 0, len(assets))
 	for _, a := range assets {
@@ -776,7 +809,12 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 		out = append(out, doc)
 	}
 	body := map[string]any{"assets": out}
-	if hasNext {
+	if offsetMode {
+		if nextOffset != nil {
+			body["next_offset"] = *nextOffset
+			body["next_cursor"] = encodeOffsetCursor(*nextOffset)
+		}
+	} else if hasNext {
 		last := assets[len(assets)-1]
 		body["next_cursor"] = encodeAssetCursor(assetCursor{
 			Version: 1,
@@ -832,17 +870,42 @@ func (s *Server) listIssuers(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !rejectMixedPagination(w, r) {
+		return
+	}
 	covered, ok := parseOptionalBool(w, r, "covered", codeInvalidCovered)
 	if !ok {
 		return
 	}
-	cursor, ok := parseIssuerCursor(w, r)
+	offsetMode := r.URL.Query().Has("offset")
+	offset := 0
+	if offsetMode {
+		offset, ok = parseOffset(w, r)
+		if !ok {
+			return
+		}
+	}
+	cursor, cursorOffset, ok := parseIssuerPaginationCursor(w, r)
 	if !ok {
+		return
+	}
+	if cursorOffset != nil {
+		offsetMode = true
+		offset = *cursorOffset
+	}
+	if offsetMode && cursor != nil {
+		writeErrorDetails(w, http.StatusBadRequest, codeInvalidPagination,
+			"use either cursor or offset, not both",
+			map[string]any{"parameters": []string{"cursor", "offset"}})
 		return
 	}
 	afterCount, afterAddress := -1, ""
 	if cursor != nil {
 		afterCount, afterAddress = cursor.AssetCount, cursor.Issuer
+	}
+	skip := 0
+	if offsetMode {
+		skip = offset
 	}
 
 	out := make([]issuerJSON, 0, limit)
@@ -874,6 +937,10 @@ func (s *Server) listIssuers(w http.ResponseWriter, r *http.Request) {
 			if covered != nil && entry.Covered != *covered {
 				continue
 			}
+			if skip > 0 {
+				skip--
+				continue
+			}
 			if len(out) == limit {
 				more = true
 				stopped = true
@@ -893,11 +960,19 @@ func (s *Server) listIssuers(w http.ResponseWriter, r *http.Request) {
 	}
 
 	body := map[string]any{"issuers": out}
-	switch {
-	case more && lastIncluded != nil:
-		body["next_cursor"] = encodeIssuerCursor(*lastIncluded)
-	case more:
-		body["next_cursor"] = encodeIssuerCursor(lastScanned)
+	if offsetMode {
+		if more {
+			next := offset + len(out)
+			body["next_offset"] = next
+			body["next_cursor"] = encodeOffsetCursor(next)
+		}
+	} else {
+		switch {
+		case more && lastIncluded != nil:
+			body["next_cursor"] = encodeIssuerCursor(*lastIncluded)
+		case more:
+			body["next_cursor"] = encodeIssuerCursor(lastScanned)
+		}
 	}
 	writeJSON(w, http.StatusOK, body)
 }
@@ -1596,11 +1671,7 @@ func (s *Server) reporters(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	limit, ok := parseLimit(w, r)
-	if !ok {
-		return
-	}
-	offset, ok := parseOffset(w, r)
+	page, ok := parsePageRequest(w, r)
 	if !ok {
 		return
 	}
@@ -1632,9 +1703,9 @@ func (s *Server) reporters(w http.ResponseWriter, r *http.Request) {
 		return reporterLess(filtered[i], filtered[j], sortBy, desc)
 	})
 
-	page, next := pageOf(filtered, limit, offset)
-	out := make([]reporterJSON, 0, len(page))
-	for _, rep := range page {
+	items, next := pageOf(filtered, page.Limit, page.Offset)
+	out := make([]reporterJSON, 0, len(items))
+	for _, rep := range items {
 		out = append(out, toReporter(rep))
 	}
 	if err := s.attachAnchors(r.Context(), out); err != nil {
@@ -1642,9 +1713,7 @@ func (s *Server) reporters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := map[string]any{"reporters": out}
-	if next != nil {
-		body["next_offset"] = *next
-	}
+	setNextPage(body, page, next)
 	writeJSON(w, http.StatusOK, body)
 }
 
@@ -1666,11 +1735,7 @@ func (s *Server) reporterContributions(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	limit, ok := parseLimit(w, r)
-	if !ok {
-		return
-	}
-	offset, ok := parseOffset(w, r)
+	pageReq, ok := parsePageRequest(w, r)
 	if !ok {
 		return
 	}
@@ -1743,7 +1808,7 @@ func (s *Server) reporterContributions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Paginate
-	page, next := pageOf(filtered, limit, offset)
+	page, next := pageOf(filtered, pageReq.Limit, pageReq.Offset)
 	outContribs := make([]map[string]any, 0, len(page))
 	for _, c := range page {
 		sp, ok := supplies[c.SAC]
@@ -1771,9 +1836,7 @@ func (s *Server) reporterContributions(w http.ResponseWriter, r *http.Request) {
 
 	totalAssets := len(contributions)
 	body := map[string]any{"contributions": outContribs, "total_assets": totalAssets}
-	if next != nil {
-		body["next_offset"] = *next
-	}
+	setNextPage(body, pageReq, next)
 	writeJSON(w, http.StatusOK, body)
 }
 
@@ -1850,11 +1913,7 @@ func (s *Server) coveredAssets(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	limit, ok := parseLimit(w, r)
-	if !ok {
-		return
-	}
-	offset, ok := parseOffset(w, r)
+	pageReq, ok := parsePageRequest(w, r)
 	if !ok {
 		return
 	}
@@ -1885,7 +1944,7 @@ func (s *Server) coveredAssets(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	page, next := pageOf(matched, limit, offset)
+	page, next := pageOf(matched, pageReq.Limit, pageReq.Offset)
 	out := make([]assetJSON, 0, len(page))
 	for _, a := range page {
 		doc, err := s.assembleWithData(r.Context(), a, supplies[a.SAC], reports[a.SAC], minTier)
@@ -1896,9 +1955,7 @@ func (s *Server) coveredAssets(w http.ResponseWriter, r *http.Request) {
 		out = append(out, doc)
 	}
 	body := map[string]any{"assets": out}
-	if next != nil {
-		body["next_offset"] = *next
-	}
+	setNextPage(body, pageReq, next)
 	writeJSON(w, http.StatusOK, body)
 }
 
@@ -1936,34 +1993,28 @@ func (s *Server) disputeHistory(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	limit, ok := parseLimit(w, r)
-	if !ok {
-		return
-	}
-	offset, ok := parseOffset(w, r)
+	pageReq, ok := parsePageRequest(w, r)
 	if !ok {
 		return
 	}
 	if !s.requireAsset(w, r, sac) {
 		return
 	}
-	list, err := s.Store.Disputes(r.Context(), sac, status, limit+1, offset)
+	list, err := s.Store.Disputes(r.Context(), sac, status, pageReq.Limit+1, pageReq.Offset)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	var next *int
-	if len(list) > limit {
-		list = list[:limit]
-		n := offset + limit
+	if len(list) > pageReq.Limit {
+		list = list[:pageReq.Limit]
+		n := pageReq.Offset + pageReq.Limit
 		next = &n
 	}
 	out := make([]coverage.Dispute, 0, len(list))
 	out = append(out, list...)
 	body := map[string]any{"disputes": out}
-	if next != nil {
-		body["next_offset"] = *next
-	}
+	setNextPage(body, pageReq, next)
 	writeJSON(w, http.StatusOK, body)
 }
 
@@ -2440,31 +2491,6 @@ func parseAssetLimit(w http.ResponseWriter, r *http.Request) (int, bool) {
 	return n, true
 }
 
-func parseAssetCursor(w http.ResponseWriter, r *http.Request) (*assetCursor, bool) {
-	v := r.URL.Query().Get("cursor")
-	if v == "" {
-		return nil, true
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(v)
-	if err != nil || base64.RawURLEncoding.EncodeToString(raw) != v {
-		writeError(w, http.StatusBadRequest, codeInvalidCursor, "invalid cursor")
-		return nil, false
-	}
-	var cursor assetCursor
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&cursor); err != nil || cursor.Version != 1 || cursor.Code == "" || cursor.Issuer == "" {
-		writeError(w, http.StatusBadRequest, codeInvalidCursor, "invalid cursor")
-		return nil, false
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		writeError(w, http.StatusBadRequest, codeInvalidCursor, "invalid cursor")
-		return nil, false
-	}
-	return &cursor, true
-}
-
 func encodeAssetCursor(cursor assetCursor) string {
 	raw, _ := json.Marshal(cursor)
 	return base64.RawURLEncoding.EncodeToString(raw)
@@ -2484,31 +2510,6 @@ func parseOptionalBool(w http.ResponseWriter, r *http.Request, name, code string
 		return nil, false
 	}
 	return &value, true
-}
-
-func parseIssuerCursor(w http.ResponseWriter, r *http.Request) (*issuerCursor, bool) {
-	v := r.URL.Query().Get("cursor")
-	if v == "" {
-		return nil, true
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(v)
-	if err != nil || base64.RawURLEncoding.EncodeToString(raw) != v {
-		writeError(w, http.StatusBadRequest, codeInvalidCursor, "invalid cursor")
-		return nil, false
-	}
-	var cursor issuerCursor
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&cursor); err != nil || cursor.Version != 1 || cursor.AssetCount < 1 || cursor.Issuer == "" {
-		writeError(w, http.StatusBadRequest, codeInvalidCursor, "invalid cursor")
-		return nil, false
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		writeError(w, http.StatusBadRequest, codeInvalidCursor, "invalid cursor")
-		return nil, false
-	}
-	return &cursor, true
 }
 
 func encodeIssuerCursor(cursor issuerCursor) string {
@@ -3032,6 +3033,7 @@ const (
 	codeInvalidLimit                  = "invalid_limit"
 	codeInvalidDate                   = "invalid_date"
 	codeInvalidOffset                 = "invalid_offset"
+	codeInvalidPagination             = "invalid_pagination"
 	codeInvalidStatus                 = "invalid_status"
 	codeInvalidMinBps                 = "invalid_min_bps"
 	codeInvalidMaxAge                 = "invalid_max_age"

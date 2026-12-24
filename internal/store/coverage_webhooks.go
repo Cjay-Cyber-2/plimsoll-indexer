@@ -11,13 +11,25 @@ import (
 // CreateCoverageWebhook stores a registration and returns it with its id and
 // creation time set. URL, SAC and thresholds must already be validated.
 func (s *Store) CreateCoverageWebhook(ctx context.Context, w coverage.Webhook) (coverage.Webhook, error) {
-	err := s.pool.QueryRow(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return coverage.Webhook{}, fmt.Errorf("begin create coverage webhook: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	err = tx.QueryRow(ctx, `
 		INSERT INTO coverage_webhooks (url, sac, min_bps, min_tier)
 		VALUES ($1, $2, $3, $4)
 		RETURNING id, created_at`,
 		w.URL, w.SAC, int32(w.MinBps), int16(w.MinTier)).Scan(&w.ID, &w.CreatedAt)
 	if err != nil {
 		return coverage.Webhook{}, fmt.Errorf("create coverage webhook: %w", err)
+	}
+	if err := recordAudit(ctx, tx, "", "coverage_webhook.create", "coverage_webhook", formatInt64(w.ID),
+		map[string]any{"url": w.URL, "sac": w.SAC, "min_bps": w.MinBps, "min_tier": w.MinTier}); err != nil {
+		return coverage.Webhook{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return coverage.Webhook{}, fmt.Errorf("commit coverage webhook: %w", err)
 	}
 	w.Alerted = false
 	return w, nil
@@ -26,12 +38,23 @@ func (s *Store) CreateCoverageWebhook(ctx context.Context, w coverage.Webhook) (
 // DeleteCoverageWebhook removes a registration and its delivery log. It returns
 // ErrNotFound when the id is unknown.
 func (s *Store) DeleteCoverageWebhook(ctx context.Context, id int64) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM coverage_webhooks WHERE id = $1`, id)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin delete coverage webhook %d: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx, `DELETE FROM coverage_webhooks WHERE id = $1`, id)
 	if err != nil {
 		return fmt.Errorf("delete coverage webhook %d: %w", id, err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
+	}
+	if err := recordAudit(ctx, tx, "", "coverage_webhook.delete", "coverage_webhook", formatInt64(id), nil); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit delete coverage webhook %d: %w", id, err)
 	}
 	return nil
 }
@@ -82,7 +105,9 @@ func (s *Store) EnqueueCoverageWebhookDelivery(ctx context.Context, webhookID in
 }
 
 // DueCoverageWebhookDeliveries returns undelivered deliveries that are due and have
-// attempts left, oldest first.
+// attempts left, in the order they were queued. A delivery waits while an
+// earlier one to the same webhook still has a retry ahead of it, so a webhook
+// never sees its alerts out of order.
 func (s *Store) DueCoverageWebhookDeliveries(ctx context.Context, limit, maxAttempts int) ([]coverage.WebhookDelivery, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT d.id, d.webhook_id, w.url, d.payload, d.attempts
@@ -91,7 +116,13 @@ func (s *Store) DueCoverageWebhookDeliveries(ctx context.Context, limit, maxAtte
 		WHERE d.delivered_at IS NULL
 		  AND d.attempts < $1
 		  AND d.next_attempt_at <= now()
-		ORDER BY d.next_attempt_at, d.id
+		  AND NOT EXISTS (
+		      SELECT 1 FROM coverage_webhook_deliveries earlier
+		      WHERE earlier.webhook_id = d.webhook_id AND earlier.id < d.id
+		        AND earlier.delivered_at IS NULL
+		        AND earlier.attempts < $1
+		        AND earlier.next_attempt_at > now())
+		ORDER BY d.id
 		LIMIT $2`, maxAttempts, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list due coverage webhook deliveries: %w", err)

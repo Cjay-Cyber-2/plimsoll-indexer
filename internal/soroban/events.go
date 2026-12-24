@@ -17,6 +17,7 @@ const (
 	EventReporterSet             = "reporter_set"
 	EventReporterMetadataUpdated = "reporter_metadata_updated"
 	EventReporterRevoked         = "reporter_revoked"
+	EventReporterSuspended       = "reporter_suspended"
 	EventThresholdsUpdated       = "thresholds_updated"
 	EventStakeChanged            = "stake_changed"
 )
@@ -88,6 +89,11 @@ type ReporterRevoked struct {
 	Reporter string
 }
 
+type ReporterSuspended struct {
+	Meta
+	Reporter string
+}
+
 // StakeChanged is a change to the stake the registry tracks for a reporter,
 // raised by top_up_stake, reduce_stake and, with NewStake zero, revoke.
 type StakeChanged struct {
@@ -140,6 +146,8 @@ func Decode(e protocol.EventInfo) (any, error) {
 		return d.dispute(name, meta, value)
 	case EventAssetGroupSet, EventAssetGroupRemoved, EventGroupCoverageUpdated:
 		return d.assetGroup(name, meta, value), nil
+	case EventUpgradeProposed, EventUpgradeExecuted, EventUpgradeCancelled:
+		return d.upgrade(name, meta, value)
 	case EventAssetListed:
 		f := d.fields(value)
 		out := AssetListed{Meta: meta, SAC: d.topicAddr(1)}
@@ -180,6 +188,9 @@ func Decode(e protocol.EventInfo) (any, error) {
 	case EventReporterRevoked:
 		out := ReporterRevoked{Meta: meta, Reporter: d.topicAddr(1)}
 		return out, d.wrap(e.ID, name)
+	case EventReporterSuspended:
+		out := ReporterSuspended{Meta: meta, Reporter: d.topicAddr(1)}
+		return out, d.wrap(e.ID, name)
 	case EventStakeChanged:
 		f := d.fields(value)
 		out := StakeChanged{Meta: meta, Reporter: d.topicAddr(1)}
@@ -189,6 +200,9 @@ func Decode(e protocol.EventInfo) (any, error) {
 	case EventThresholdsUpdated:
 		return ThresholdsUpdated{Meta: meta}, d.wrap(e.ID, name)
 	default:
+		if ev, ok := decodeRegistryEvent(name, meta, &d, value); ok {
+			return ev, d.wrap(e.ID, name)
+		}
 		return nil, nil
 	}
 }

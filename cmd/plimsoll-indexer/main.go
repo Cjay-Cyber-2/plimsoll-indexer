@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -20,8 +21,13 @@ import (
 
 	"github.com/stellar/go-stellar-sdk/clients/rpcclient"
 	"github.com/stellar/go-stellar-sdk/keypair"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/reflection"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/api"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/api/grpcv1"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/buildinfo"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/changelog"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/config"
@@ -51,7 +57,7 @@ func main() {
 		case "keygen":
 			os.Exit(runKeygenCommand(args))
 		case "migrate":
-			os.Exit(runMigrateCommand(args))
+			os.Exit(runMigrateCommand(args, os.Stdout, os.Stderr))
 		case "reindex":
 			os.Exit(runReindexCommand(args))
 		case "backfill":
@@ -76,10 +82,95 @@ func main() {
 	})
 	build := buildinfo.Get()
 	loggers.base.Info("starting plimsoll-indexer", "version", build.Version, "commit", build.Commit, "go", build.Go)
-	if err := run(cfg, build, loggers); err != nil {
-		loggers.base.Error("indexer stopped", "err", err)
-		os.Exit(1)
+	if cfg.MultiNetwork {
+		if err := runMultiNetwork(cfg, build, loggers); err != nil {
+			loggers.base.Error("multi-network indexer stopped", "err", err)
+			os.Exit(1)
+		}
+	} else {
+		if err := run(cfg, build, loggers); err != nil {
+			loggers.base.Error("indexer stopped", "err", err)
+			os.Exit(1)
+		}
 	}
+}
+
+func runMultiNetwork(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) error {
+	log := loggers.base
+	log.Info("starting multi-network indexer", "version", build.Version)
+
+	testnetCfg := cfg
+	testnetCfg.RPCURL = cfg.TestnetRPCURL
+	testnetCfg.RPCURLs = []string{cfg.TestnetRPCURL}
+	testnetCfg.NetworkPassphrase = cfg.TestnetPassphrase
+	if cfg.TestnetCoverageID != "" {
+		testnetCfg.CoverageLedgerID = cfg.TestnetCoverageID
+	}
+	if cfg.TestnetRegistryID != "" {
+		testnetCfg.ReporterRegistryID = cfg.TestnetRegistryID
+	}
+
+	mainnetCfg := cfg
+	mainnetCfg.RPCURL = cfg.MainnetRPCURL
+	mainnetCfg.RPCURLs = []string{cfg.MainnetRPCURL}
+	mainnetCfg.NetworkPassphrase = cfg.MainnetPassphrase
+	if cfg.MainnetCoverageID != "" {
+		mainnetCfg.CoverageLedgerID = cfg.MainnetCoverageID
+	}
+	if cfg.MainnetRegistryID != "" {
+		mainnetCfg.ReporterRegistryID = cfg.MainnetRegistryID
+	}
+
+	var wg sync.WaitGroup
+	errChan := make(chan error, 2)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		testnetLoggers := &componentLoggers{
+			base:        loggers.base.With("network", "testnet"),
+			api:         loggers.api.With("network", "testnet"),
+			worker:      loggers.worker.With("network", "testnet"),
+			ingest:      loggers.ingest.With("network", "testnet"),
+			baseLevel:   loggers.baseLevel,
+			workerLevel: loggers.workerLevel,
+			apiLevel:    loggers.apiLevel,
+			ingestLevel: loggers.ingestLevel,
+		}
+		if err := run(testnetCfg, build, testnetLoggers); err != nil && !errors.Is(err, context.Canceled) {
+			errChan <- fmt.Errorf("testnet: %w", err)
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		mainnetLoggers := &componentLoggers{
+			base:        loggers.base.With("network", "mainnet"),
+			api:         loggers.api.With("network", "mainnet"),
+			worker:      loggers.worker.With("network", "mainnet"),
+			ingest:      loggers.ingest.With("network", "mainnet"),
+			baseLevel:   loggers.baseLevel,
+			workerLevel: loggers.workerLevel,
+			apiLevel:    loggers.apiLevel,
+			ingestLevel: loggers.ingestLevel,
+		}
+		if err := run(mainnetCfg, build, mainnetLoggers); err != nil && !errors.Is(err, context.Canceled) {
+			errChan <- fmt.Errorf("mainnet: %w", err)
+		}
+	}()
+
+	wg.Wait()
+	close(errChan)
+
+	var errs []error
+	for err := range errChan {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
 }
 
 func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) error {
@@ -103,11 +194,38 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		log.Info("secrets loaded", "provider", cfg.SecretsProvider)
 	}
 
-	db, err := store.OpenWithPassword(ctx, cfg.DatabaseURL, cfg.DatabasePassword)
+	db, err := store.OpenWithOptions(ctx, cfg.DatabaseURL, cfg.DatabasePassword, store.OpenOptions{
+		MaxConns:        cfg.DatabasePoolMaxConns,
+		MaxConnIdleTime: cfg.DatabasePoolMaxConnIdleTime,
+		SkipMigrations:  !cfg.DatabaseAutoMigrate,
+		ConnectAttempts: cfg.DatabaseConnectRetries,
+		RetryBaseDelay:  cfg.DatabaseRetryBaseDelay,
+		RetryMaxDelay:   cfg.DatabaseRetryMaxDelay,
+	})
 	if err != nil {
 		return err
 	}
 	defer db.Close()
+	var apiReader api.Reader = db
+	if cfg.DatabaseReadReplicaURL != "" {
+		replicaPassword := cfg.DatabaseReadReplicaPassword
+		if replicaPassword == "" {
+			replicaPassword = cfg.DatabasePassword
+		}
+		replica, err := store.OpenReadReplicaWithOptions(ctx, cfg.DatabaseReadReplicaURL, replicaPassword, store.OpenOptions{
+			MaxConns:        cfg.DatabasePoolMaxConns,
+			MaxConnIdleTime: cfg.DatabasePoolMaxConnIdleTime,
+			ConnectAttempts: cfg.DatabaseConnectRetries,
+			RetryBaseDelay:  cfg.DatabaseRetryBaseDelay,
+			RetryMaxDelay:   cfg.DatabaseRetryMaxDelay,
+		})
+		if err != nil {
+			return fmt.Errorf("open database read replica: %w", err)
+		}
+		defer replica.Close()
+		apiReader = replica
+		log.Info("API reads routed to database read replica")
+	}
 
 	// Ingestion publishes into this hub, and /v1/events streams from it. It is
 	// in-process: one instance fans out to its own clients, and a reconnecting
@@ -150,6 +268,25 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		observations = metrics.New()
 		log.Info("Prometheus metrics enabled", "path", "/metrics")
 	}
+	if observations != nil && metrics.OTLPConfigured() {
+		otlpExporter, err := metrics.NewOTLPExporter(ctx)
+		if err != nil {
+			return fmt.Errorf("configure OpenTelemetry metrics: %w", err)
+		}
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+			defer cancel()
+			if err := otlpExporter.Shutdown(shutdownCtx); err != nil {
+				log.Error("shut down OpenTelemetry metrics", "err", err)
+			}
+		}()
+		otelLog := log.With("job", "otel-metrics")
+		otelLog.Info("OpenTelemetry metrics export enabled")
+		jobs.startEvery(ctx, "otel-metrics", time.Minute, otelLog,
+			func(ctx context.Context) error { return otlpExporter.Export(ctx, observations) })
+	} else if metrics.OTLPConfigured() {
+		log.Warn("OTLP endpoint is set but METRICS_ENABLED is false; metrics export is disabled")
+	}
 	// The gauges the API always serves at /metrics. The drift monitor fills
 	// them from the workers below.
 	gauges := metrics.NewRegistry()
@@ -176,6 +313,9 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 
 	// Ingest once before the other jobs start, so they see the listed assets.
 	ingestLog := loggers.ingest.With("job", "ingest")
+	if !cfg.EventFilter.All() {
+		ingestLog.Info("event filter enabled", "event_types", cfg.EventFilter.Names())
+	}
 	ingester := &worker.Ingester{
 		RPC:                    rpc,
 		RPCs:                   rpcClients,
@@ -185,6 +325,8 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		StartLedger:            cfg.StartLedger,
 		Workers:                cfg.IngestWorkers,
 		ReporterStaleThreshold: cfg.ReporterStaleThreshold,
+		FailoverCooldown:       cfg.RPCFailoverCooldown,
+		Events:                 cfg.EventFilter,
 		Log:                    ingestLog,
 	}
 	if observations != nil {
@@ -202,14 +344,16 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	// before the API starts answering.
 	reportersLog := loggers.ingest.With("job", "reporters")
 	reporterIngester := &worker.Ingester{
-		RPC:         rpc,
-		RPCs:        rpcClients,
-		RPCURLs:     cfg.RPCURLs,
-		Store:       db,
-		ContractIDs: []string{cfg.ReporterRegistryID},
-		RegistryID:  cfg.ReporterRegistryID,
-		StartLedger: cfg.StartLedger,
-		Log:         reportersLog,
+		RPC:              rpc,
+		RPCs:             rpcClients,
+		RPCURLs:          cfg.RPCURLs,
+		Store:            db,
+		ContractIDs:      []string{cfg.ReporterRegistryID},
+		RegistryID:       cfg.ReporterRegistryID,
+		StartLedger:      cfg.StartLedger,
+		FailoverCooldown: cfg.RPCFailoverCooldown,
+		Events:           cfg.EventFilter,
+		Log:              reportersLog,
 	}
 	if err := reporterIngester.RunReporters(ctx); err != nil {
 		reportersLog.Error("initial reporter ingest failed", "err", err)
@@ -218,19 +362,42 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 
 	// Repairs what an ingestion gap lost by reading contract state back.
 	// Reading is simulation, so this needs no key and runs even on an instance
-	// that cannot sign.
+	// that cannot sign. RECONCILE_INTERVAL=0 turns periodic reconciliation off.
 	reconcileLog := loggers.worker.With("job", "reconcile")
-	reconciler := &worker.Reconciler{
-		Invoker:            &soroban.Reader{RPC: rpc},
-		Store:              db,
-		LedgerID:           cfg.CoverageLedgerID,
-		ReporterRegistryID: cfg.ReporterRegistryID,
-		Log:                reconcileLog,
+	if cfg.ReconcileInterval > 0 {
+		reconciler := &worker.Reconciler{
+			Invoker:            &soroban.Reader{RPC: rpc},
+			Store:              db,
+			LedgerID:           cfg.CoverageLedgerID,
+			ReporterRegistryID: cfg.ReporterRegistryID,
+			Events:             cfg.EventFilter,
+			Log:                reconcileLog,
+		}
+		if err := reconciler.Run(ctx); err != nil {
+			reconcileLog.Error("initial reconcile failed", "err", err)
+		}
+		jobs.startEvery(ctx, "reconcile", cfg.ReconcileInterval, reconcileLog, reconciler.Run)
+		reconcileLog.Info("periodic reconciliation enabled", "interval", cfg.ReconcileInterval)
+	} else {
+		reconcileLog.Info("periodic reconciliation disabled (RECONCILE_INTERVAL=0)")
 	}
-	if err := reconciler.Run(ctx); err != nil {
-		reconcileLog.Error("initial reconcile failed", "err", err)
+
+	// Records which code each contract runs, so stored events carry the
+	// version that emitted them (#283). Reads the chain only for a contract
+	// with no code history or after an upgrade, so most runs make no calls.
+	codeLog := loggers.worker.With("job", "contract_code")
+	contractCode := &worker.ContractCode{
+		Code:        &soroban.CodeReader{RPC: rpc},
+		Store:       db,
+		ContractIDs: []string{cfg.CoverageLedgerID, cfg.ReporterRegistryID},
+		Log:         codeLog,
 	}
-	jobs.startEvery(ctx, "reconcile", cfg.ReconcileInterval, reconcileLog, reconciler.Run)
+	if err := contractCode.Run(ctx); err != nil {
+		codeLog.Error("initial contract code read failed", "err", err)
+	}
+	if cfg.ReconcileInterval > 0 {
+		jobs.startEvery(ctx, "contract_code", cfg.ReconcileInterval, codeLog, contractCode.Run)
+	}
 
 	tomlLog := loggers.worker.With("job", "toml")
 	tomlSync := &worker.TomlSync{
@@ -346,7 +513,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 
 	var graphqlHandler http.Handler
 	if cfg.GraphQLEnabled {
-		graphqlHandler = graphql.NewHandler(db, cfg.IsProduction())
+		graphqlHandler = graphql.NewHandler(apiReader, cfg.IsProduction())
 		log.Info("graphql enabled", "introspection", !cfg.IsProduction())
 	} else {
 		log.Info("graphql disabled (ENABLE_GRAPHQL not set)")
@@ -360,7 +527,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	}
 
 	apiServer := &api.Server{
-		Store: db,
+		Store: apiReader,
 		Network: api.NetworkInfo{
 			NetworkPassphrase:  cfg.NetworkPassphrase,
 			RPCURL:             cfg.RPCURL,
@@ -378,14 +545,35 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		WebhookAdminToken:    cfg.WebhookAdminToken,
 		WebhookAPIKeys:       cfg.WebhookAPIKeys,
 		WebhookCodec:         webhookCodec,
+		APIKeyAuthEnabled:    cfg.APIKeyAuthEnabled,
+		APIKeyValidator:      db,
 		CoverageWebhooks:     db,
 		WebhookSigningSecret: cfg.WebhookSigningSecret,
+		ReporterSuspensions:  db,
 		Changelog:            changes,
 		Events:               hub,
 		// Closing ctx ends live streams so shutdown does not wait on them.
-		Done:    ctx.Done(),
-		Gauges:  gauges,
-		Metrics: observations,
+		Done:                ctx.Done(),
+		Gauges:              gauges,
+		Metrics:             observations,
+		MaxRequestBodyBytes: cfg.MaxRequestBodyBytes,
+		Cache: api.NewResponseCache(api.CacheConfig{
+			DefaultTTL: cfg.QueryCacheTTL,
+			TTLs:       cfg.QueryCacheTTLs,
+		}),
+	}
+	if cfg.RateLimitEnabled && (cfg.RateLimitPerIP > 0 || cfg.RateLimitPerKey > 0) {
+		apiServer.RateLimit = api.NewRateLimiter(api.RateLimitConfig{
+			PerIP:  cfg.RateLimitPerIP,
+			PerKey: cfg.RateLimitPerKey,
+			Window: cfg.RateLimitWindow,
+		})
+		loggers.api.Info("rate limiting enabled",
+			"per_ip", cfg.RateLimitPerIP,
+			"per_key", cfg.RateLimitPerKey,
+			"window", cfg.RateLimitWindow.String())
+	} else {
+		loggers.api.Info("rate limiting disabled")
 	}
 	if webhookDispatcher != nil {
 		apiServer.WebhookRetryer = webhookDispatcher
@@ -399,6 +587,29 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		IdleTimeout:       60 * time.Second, // Reclaims keep-alive connections that are left idle.
 		MaxHeaderBytes:    1 << 20,          // Caps request headers at 1 MiB to limit per-connection memory use.
 	}
+	var (
+		grpcServer *grpc.Server
+		grpcErr    = make(chan error, 1)
+	)
+	if cfg.GRPCPort != "" && cfg.GRPCPort != "0" {
+		lis, err := net.Listen("tcp", ":"+cfg.GRPCPort)
+		if err != nil {
+			return fmt.Errorf("listen gRPC: %w", err)
+		}
+		grpcServer = grpc.NewServer()
+		grpcv1.RegisterIndexerServer(grpcServer, api.NewGRPCServer(apiServer))
+		healthSrv := health.NewServer()
+		healthSrv.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+		healthpb.RegisterHealthServer(grpcServer, healthSrv)
+		reflection.Register(grpcServer)
+		go func() {
+			if err := grpcServer.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+				grpcErr <- err
+				stop()
+			}
+		}()
+		loggers.api.Info("gRPC listening", "addr", lis.Addr())
+	}
 	var shutdownDeadline atomic.Int64
 	go func() {
 		<-ctx.Done()
@@ -410,7 +621,24 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	loggers.api.Info("listening", "addr", srv.Addr)
 	err = srv.ListenAndServe()
 	stop()
+	if grpcServer != nil {
+		stopped := make(chan struct{})
+		go func() {
+			grpcServer.GracefulStop()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(cfg.ShutdownTimeout):
+			grpcServer.Stop()
+		}
+	}
 	jobs.wait(shutdownRemaining(shutdownDeadline.Load(), cfg.ShutdownTimeout), log)
+	select {
+	case err := <-grpcErr:
+		return fmt.Errorf("serve gRPC: %w", err)
+	default:
+	}
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

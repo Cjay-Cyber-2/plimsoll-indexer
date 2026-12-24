@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -23,9 +24,10 @@ const migrationLockKey = int64(0x706c696d2d6d6967) // "plim-mig" in hex ASCII
 var migrationFileName = regexp.MustCompile(`^([0-9]{4})_([a-z0-9_]+)\.sql$`)
 
 type migration struct {
-	Version int
-	Name    string
-	SQL     string
+	Version     int
+	Name        string
+	SQL         string
+	RollbackSQL string
 }
 
 // key is how a migration is recorded: its version alone does not identify it.
@@ -65,6 +67,12 @@ func loadMigrations(fsys fs.FS) ([]migration, error) {
 			return nil, fmt.Errorf("read migration %q: %w", e.Name(), err)
 		}
 		out = append(out, migration{Version: version, Name: m[2], SQL: string(body)})
+	}
+	for i := range out {
+		rbName := fmt.Sprintf("%04d_%s.down.sql", out[i].Version, out[i].Name)
+		if rbBody, err := fs.ReadFile(fsys, rbName); err == nil {
+			out[i].RollbackSQL = string(rbBody)
+		}
 	}
 	// Versions must cover 1..N without gaps. Equal versions are allowed and run
 	// in name order: they are changes that landed together from separate
@@ -137,33 +145,12 @@ func migrate(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) error {
 		return fmt.Errorf("re-key schema_migrations: %w", err)
 	}
 
-	applied := map[string]bool{}
-	rows, err := tx.Query(ctx, `SELECT name FROM schema_migrations`)
+	applied, err := appliedMigrations(ctx, tx)
 	if err != nil {
-		return fmt.Errorf("read schema_migrations: %w", err)
-	}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			rows.Close()
-			return fmt.Errorf("read schema_migrations: %w", err)
-		}
-		// Before migrations were recorded by name, the ones sharing a version
-		// were recorded as one row with their names joined by commas. Reading
-		// such a row as a single name would run those migrations again.
-		for _, n := range strings.Split(name, ",") {
-			applied[n] = true
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("read schema_migrations: %w", err)
+		return err
 	}
 
-	for _, m := range migrations {
-		if applied[m.Name] {
-			continue
-		}
+	for _, m := range pendingMigrations(migrations, applied) {
 		if _, err := tx.Exec(ctx, m.SQL); err != nil {
 			return fmt.Errorf("apply migration %04d_%s: %w", m.Version, m.Name, err)
 		}
@@ -179,24 +166,201 @@ func migrate(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) error {
 	return nil
 }
 
+// appliedMigrations returns the names recorded in schema_migrations.
+func appliedMigrations(ctx context.Context, tx pgx.Tx) (map[string]bool, error) {
+	rows, err := tx.Query(ctx, `SELECT name FROM schema_migrations`)
+	if err != nil {
+		return nil, fmt.Errorf("read schema_migrations: %w", err)
+	}
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("read schema_migrations: %w", err)
+	}
+	applied := make(map[string]bool, len(names))
+	for _, name := range names {
+		// Before migrations were recorded by name, the ones sharing a version
+		// were recorded as one row with their names joined by commas. Reading
+		// such a row as a single name would run those migrations again.
+		for _, n := range strings.Split(name, ",") {
+			applied[n] = true
+		}
+	}
+	return applied, nil
+}
+
+// pendingMigrations returns the migrations not in applied, in the order they run.
+func pendingMigrations(migrations []migration, applied map[string]bool) []migration {
+	var out []migration
+	for _, m := range migrations {
+		if !applied[m.Name] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// PendingMigration is a migration a database has not applied yet.
+type PendingMigration struct {
+	// Name is the file name without its extension, such as 0005_disputes.
+	Name string
+	SQL  string
+}
+
+// PreviewMigrations returns the migrations RunMigrations would apply, in order,
+// without running them (#359). It works in a read-only transaction, so Postgres
+// itself refuses any write, and it takes no lock that blocks other sessions.
+func PreviewMigrations(ctx context.Context, url string) ([]PendingMigration, error) {
+	pool, err := migrationPool(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	defer pool.Close()
+	return previewMigrations(ctx, pool, migrationsFS())
+}
+
+func previewMigrations(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) ([]PendingMigration, error) {
+	migrations, err := loadMigrations(fsys)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, fmt.Errorf("begin migration preview: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// A database no indexer has started on has no schema_migrations yet.
+	var recorded bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('schema_migrations') IS NOT NULL`).Scan(&recorded); err != nil {
+		return nil, fmt.Errorf("look up schema_migrations: %w", err)
+	}
+	applied := map[string]bool{}
+	if recorded {
+		if applied, err = appliedMigrations(ctx, tx); err != nil {
+			return nil, err
+		}
+	}
+	var out []PendingMigration
+	for _, m := range pendingMigrations(migrations, applied) {
+		out = append(out, PendingMigration{Name: m.key(), SQL: m.SQL})
+	}
+	return out, nil
+}
+
 // RunMigrations connects to the database, applies any pending migrations under
 // an advisory lock, and commits them in a single transaction.
 func RunMigrations(ctx context.Context, url string) error {
+	pool, err := migrationPool(ctx, url)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	return migrate(ctx, pool, migrationsFS())
+}
+
+// RollbackMigration rolls back the last N applied migrations.
+func RollbackMigration(ctx context.Context, url string, steps int) error {
+	pool, err := migrationPool(ctx, url)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	migrations, err := loadMigrations(migrationsFS())
+	if err != nil {
+		return err
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin rollback: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationLockKey); err != nil {
+		return fmt.Errorf("lock migrations: %w", err)
+	}
+
+	var recorded bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('schema_migrations') IS NOT NULL`).Scan(&recorded); err != nil {
+		return fmt.Errorf("look up schema_migrations: %w", err)
+	}
+	if !recorded {
+		return fmt.Errorf("no applied migrations to rollback")
+	}
+
+	rows, err := tx.Query(ctx, `SELECT name FROM schema_migrations ORDER BY applied_at DESC, version DESC`)
+	if err != nil {
+		return fmt.Errorf("read schema_migrations: %w", err)
+	}
+	appliedNames, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("read schema_migrations: %w", err)
+	}
+
+	mMap := make(map[string]migration)
+	for _, m := range migrations {
+		mMap[m.key()] = m
+	}
+
+	rolledBack := 0
+	for _, name := range appliedNames {
+		if rolledBack >= steps {
+			break
+		}
+		m, ok := mMap[name]
+		if !ok {
+			// Fallback if name in DB doesn't match key exactly but matches Name
+			found := false
+			for _, mig := range migrations {
+				if mig.Name == name {
+					m = mig
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("migration %q not found in definition", name)
+			}
+		}
+
+		if m.RollbackSQL == "" {
+			return fmt.Errorf("migration %04d_%s has no rollback script", m.Version, m.Name)
+		}
+
+		if _, err := tx.Exec(ctx, m.RollbackSQL); err != nil {
+			return fmt.Errorf("rollback migration %04d_%s: %w", m.Version, m.Name, err)
+		}
+
+		if _, err := tx.Exec(ctx, `DELETE FROM schema_migrations WHERE name = $1`, name); err != nil {
+			return fmt.Errorf("remove migration record %s: %w", name, err)
+		}
+		rolledBack++
+	}
+
+	if rolledBack == 0 {
+		return fmt.Errorf("no migrations rolled back")
+	}
+
+	return tx.Commit(ctx)
+}
+
+func migrationPool(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
-		return fmt.Errorf("parse database url: %w", err)
+		return nil, fmt.Errorf("parse database url: %w", err)
 	}
 	cfg.ConnConfig.RuntimeParams["timezone"] = "UTC"
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
-		return fmt.Errorf("connect: %w", err)
+		return nil, fmt.Errorf("connect: %w", err)
 	}
-	defer pool.Close()
 
 	if err := pool.Ping(ctx); err != nil {
-		return fmt.Errorf("ping: %w", err)
+		pool.Close()
+		return nil, fmt.Errorf("ping: %w", err)
 	}
-	return migrate(ctx, pool, migrationsFS())
+	return pool, nil
 }
 
 // migrationsFS is the migrations directory compiled into the binary.

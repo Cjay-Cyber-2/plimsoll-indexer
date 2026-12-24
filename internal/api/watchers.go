@@ -10,14 +10,15 @@ func (s *Server) assetWatchers(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 		}
-	limit, offset, ok := parseLimit(w, r), 0, true
+	limit, _, ok := parseLimit(w, r), 0, true
 	if !ok {
 		return
 	}
+	offset := 0
 	if !s.requireAsset(w, r, sac) {
 		return
 	}
-	watchers, err := s.Store.GetAssetWatchers(r.Context(), sac, limit, offset)
+	watchers, err := s.store.GetAssetWatchers(r.Context(), sac, limit, offset)
 	if err != nil {
 		s.fail(w, err)
 		return

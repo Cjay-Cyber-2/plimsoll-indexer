@@ -487,8 +487,10 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 			LedgerID:     cfg.CoverageLedgerID,
 			RepostAfter:  cfg.RepostAfter,
 			DecimalCheck: cfg.DecimalCheckEnabled,
-			Log:          posterLog,
-			Now:          time.Now,
+			// #275: one transaction per asset unless the operator opts in.
+			MaxPostsPerBatch: int(cfg.PosterMaxBatch),
+			Log:              posterLog,
+			Now:              time.Now,
 		}
 		if observations != nil {
 			poster.Metrics = observations
@@ -534,6 +536,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 			ReporterRegistryID: cfg.ReporterRegistryID,
 		},
 		CORS:                 cfg.CORSOrigins,
+		ReporterInterval:     cfg.ReporterStaleThreshold,
 		Log:                  loggers.api.With("component", "api"),
 		Now:                  time.Now,
 		Build:                build,

@@ -182,6 +182,12 @@ type Server struct {
 	// not wait on connections that never go idle.
 	Done <-chan struct{}
 
+	// ReporterInterval is REPORTER_STALE_THRESHOLD: how old a reporter's
+	// latest report for an asset may be before it counts as stale. It is the
+	// interval GET /v1/reporters/{address}/cadence turns into deadlines
+	// (#274). Zero means the check is disabled and nothing is ever due.
+	ReporterInterval time.Duration
+
 	// RateLimit, when set, applies per-IP and per-API-key limits to every
 	// request. Nil disables rate limiting.
 	RateLimit *RateLimiter

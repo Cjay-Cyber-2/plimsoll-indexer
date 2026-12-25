@@ -78,6 +78,8 @@ type Reader interface {
 	Breakdown(ctx context.Context, hash string) ([]byte, error)
 	Attestation(ctx context.Context, sac string) (store.Attestation, error)
 	AuditHistory(ctx context.Context, sac string, after *store.AuditCursor, limit int) ([]store.AuditEvent, error)
+	// ListAuditTrail backs /v1/admin/audit-trail.
+	ListAuditTrail(ctx context.Context, filter store.AuditFilter) ([]store.AuditEntry, error)
 	Progress(ctx context.Context, name string) (store.Progress, error)
 	// EventsSince backs Last-Event-ID resume from stored events.
 	EventsSince(ctx context.Context, after string, limit int) ([]any, error)
@@ -180,9 +182,22 @@ type Server struct {
 	// not wait on connections that never go idle.
 	Done <-chan struct{}
 
+	// ReporterInterval is REPORTER_STALE_THRESHOLD: how old a reporter's
+	// latest report for an asset may be before it counts as stale. It is the
+	// interval GET /v1/reporters/{address}/cadence turns into deadlines
+	// (#274). Zero means the check is disabled and nothing is ever due.
+	ReporterInterval time.Duration
+
 	// RateLimit, when set, applies per-IP and per-API-key limits to every
 	// request. Nil disables rate limiting.
 	RateLimit *RateLimiter
+
+	// MaxRequestBodyBytes caps the size of every request body. Zero disables
+	// the limit.
+	MaxRequestBodyBytes int64
+	// Cache, when set, caches successful GET responses per route pattern
+	// using the cache's configured TTLs.
+	Cache *ResponseCache
 
 	// Gauges are the figures the workers publish, such as RPC ledger drift.
 	// Metrics is the ingest, poster and request instrumentation METRICS_ENABLED
@@ -240,6 +255,9 @@ func (s *Server) Handler() http.Handler {
 		var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rt.Handle(s, w, r)
 		})
+		if s.Cache != nil {
+			handler = s.Cache.Handler(rt.Pattern, handler)
+		}
 		if rt.Premium && s.APIKeyAuthEnabled {
 			handler = APIKeyMiddleware(s.APIKeyValidator, s.Log, handler)
 		}
@@ -257,6 +275,9 @@ func (s *Server) Handler() http.Handler {
 	// Request metrics wrap the mux directly: the mux sets the matched pattern
 	// on the request it is given, which is what they are labelled with.
 	var h http.Handler = mux
+	if s.MaxRequestBodyBytes > 0 {
+		h = s.limitRequestBody(h)
+	}
 	if s.Metrics != nil {
 		h = s.Metrics.Middleware(h)
 	}
@@ -264,6 +285,25 @@ func (s *Server) Handler() http.Handler {
 		h = s.RateLimit.Middleware(h)
 	}
 	return s.compress(s.cors(errorEnvelope(h)))
+}
+
+func (s *Server) limitRequestBody(next http.Handler) http.Handler {
+	limit := s.MaxRequestBodyBytes
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil && r.ContentLength > limit {
+			writeError(w, http.StatusRequestEntityTooLarge, codePayloadTooLarge, "request body is too large")
+			return
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func bodyTooLarge(err error) bool {
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr)
 }
 
 func deprecatedV1(next http.Handler) http.Handler {
@@ -642,8 +682,23 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) openAPI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/yaml")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(openAPISpec)
+}
+
+func (s *Server) openAPIJSON(w http.ResponseWriter, _ *http.Request) {
+	spec, err := OpenAPIDocumentJSON()
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(spec)
 }
 
 const swaggerUIHTML = `<!DOCTYPE html>
@@ -662,6 +717,7 @@ const swaggerUIHTML = `<!DOCTYPE html>
     window.ui = SwaggerUIBundle({
       url: '/openapi.yaml',
       dom_id: '#swagger-ui',
+      persistAuthorization: true,
     });
   };
 </script>
@@ -676,6 +732,8 @@ const swaggerUIHTML = `<!DOCTYPE html>
 // @Router /docs [get]
 func (s *Server) docsUI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(swaggerUIHTML))
 }
@@ -1870,6 +1928,10 @@ func (s *Server) suspendReporter(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<10)
 	var req suspendReporterRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if bodyTooLarge(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, codePayloadTooLarge, "request body is too large")
+			return
+		}
 		writeError(w, http.StatusBadRequest, codeInvalidBody,
 			"body must be a JSON object with suspended_until")
 		return
@@ -1881,7 +1943,7 @@ func (s *Server) suspendReporter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	until = until.UTC()
-	if err := s.ReporterSuspensions.SuspendReporter(r.Context(), address, until); err != nil {
+	if err := s.ReporterSuspensions.SuspendReporter(store.WithAuditActor(r.Context(), "admin"), address, until); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, codeReporterNotFound, "active reporter not found")
 			return
@@ -2082,10 +2144,15 @@ func (s *Server) createWebhook(w http.ResponseWriter, r *http.Request) {
 	if !s.webhookConfigured(w) {
 		return
 	}
-	ownerKeyHash, _, ok := s.authorizeWebhookAPIKey(w, r)
+	ownerKeyHash, isAdmin, ok := s.authorizeWebhookAPIKey(w, r)
 	if !ok {
 		return
 	}
+	actor := ownerKeyHash
+	if isAdmin {
+		actor = "admin"
+	}
+	r = r.WithContext(store.WithAuditActor(r.Context(), actor))
 	body, err := io.ReadAll(io.LimitReader(r.Body, 4097))
 	if err != nil || len(body) > 4096 {
 		writeError(w, http.StatusBadRequest, codeInvalidBody, "request body must be valid JSON under 4KB")
@@ -2248,7 +2315,11 @@ func (s *Server) deleteWebhook(w http.ResponseWriter, r *http.Request) {
 			"webhook id must be a positive integer", map[string]any{"id": r.PathValue("id")})
 		return
 	}
-	err = s.WebhookStore.DeleteWebhook(r.Context(), id, ownerKeyHash, isAdmin)
+	actor := ownerKeyHash
+	if isAdmin {
+		actor = "admin"
+	}
+	err = s.WebhookStore.DeleteWebhook(store.WithAuditActor(r.Context(), actor), id, ownerKeyHash, isAdmin)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, codeWebhookNotFound, "webhook not found")
 		return
@@ -2346,6 +2417,10 @@ func (s *Server) createCoverageWebhook(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req coverageWebhookRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if bodyTooLarge(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, codePayloadTooLarge, "request body is too large")
+			return
+		}
 		writeError(w, http.StatusBadRequest, codeInvalidBody, "body must be a JSON object")
 		return
 	}
@@ -2354,7 +2429,7 @@ func (s *Server) createCoverageWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, code, msg)
 		return
 	}
-	wh, err := s.CoverageWebhooks.CreateCoverageWebhook(r.Context(), coverage.Webhook{
+	wh, err := s.CoverageWebhooks.CreateCoverageWebhook(store.WithAuditActor(r.Context(), "admin"), coverage.Webhook{
 		URL: req.URL, SAC: req.SAC, MinBps: req.MinBps, MinTier: req.MinTier,
 	})
 	if err != nil {
@@ -2374,7 +2449,7 @@ func (s *Server) deleteCoverageWebhook(w http.ResponseWriter, r *http.Request) {
 			"webhook id must be a positive integer", map[string]any{"id": r.PathValue("id")})
 		return
 	}
-	err = s.CoverageWebhooks.DeleteCoverageWebhook(r.Context(), id)
+	err = s.CoverageWebhooks.DeleteCoverageWebhook(store.WithAuditActor(r.Context(), "admin"), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, codeWebhookNotFound, "webhook not found")
 		return
@@ -3063,6 +3138,7 @@ const (
 	codeInvalidCovered                = "invalid_covered"
 	codeInvalidIncludeDeleted         = "invalid_include_deleted"
 	codeRateLimited                   = "rate_limited"
+	codePayloadTooLarge               = "payload_too_large"
 )
 
 func parseMinBps(w http.ResponseWriter, r *http.Request) (uint32, bool) {

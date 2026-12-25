@@ -96,6 +96,18 @@ type Config struct {
 	// MaxRPCDriftLedgers is how far the RPC endpoints may differ before the
 	// drift monitor logs a warning.
 	MaxRPCDriftLedgers uint32
+	// RPCFailoverCooldown is how long a failed RPC endpoint is skipped before
+	// failover tries it again. Zero disables the cooldown.
+	RPCFailoverCooldown time.Duration
+	// MaxRequestBodyBytes caps the size of an API request body. Requests
+	// larger than this answer 413. Zero disables the limit.
+	MaxRequestBodyBytes int64
+	// QueryCacheTTL is the default in-memory cache lifetime for GET API
+	// responses. Zero disables the default; per-endpoint TTLs still apply.
+	QueryCacheTTL time.Duration
+	// QueryCacheTTLs maps an API route pattern (such as /v1/stats) to its
+	// cache lifetime. A zero value disables caching for that route.
+	QueryCacheTTLs map[string]time.Duration
 	// HTTP API rate limiting. PerIP and PerKey are requests allowed per
 	// Window; zero disables that bucket. Enabled defaults to true.
 	RateLimitEnabled bool
@@ -221,6 +233,12 @@ type Config struct {
 	// ReporterStaleThreshold is how old a reporter's latest report may be
 	// before ingestion logs a warning. Zero disables the check.
 	ReporterStaleThreshold time.Duration
+	// PosterMaxBatch is how many asset snapshots one supply post may carry
+	// through the coverage ledger's post_supply_many (#275). 0 or 1 posts
+	// each asset in its own transaction, which is the default and the only
+	// behaviour a ledger without that entry point supports. A refused batch
+	// falls back to individual posts, so raising this cannot lose a snapshot.
+	PosterMaxBatch int64
 }
 
 // Field is one environment variable's entry in a Report.
@@ -530,6 +548,8 @@ func Validate() (Config, Report) {
 	c.loadWebhooks(&rep)
 	c.loadDurations(&rep)
 	c.loadRateLimits(&rep)
+	c.loadRequestLimits(&rep)
+	c.loadQueryCache(&rep)
 
 	i = rep.add("KEEP_AWAKE_URL", `URL or "none"`, c.KeepAwakeURL, false, false)
 	if c.KeepAwakeURL != "" {
@@ -546,6 +566,7 @@ func Validate() (Config, Report) {
 		{"INCLUSION_FEE", &c.InclusionFee},
 		{"RESOURCE_FEE_MARGIN_PCT", &c.ResourceFeeMarginPct},
 		{"POSTER_LOW_BALANCE_STROOPS", &c.PosterLowBalanceStroops},
+		{"POSTER_MAX_BATCH", &c.PosterMaxBatch},
 	}
 	for _, f := range int64s {
 		value := os.Getenv(f.name)
@@ -802,6 +823,7 @@ func (c *Config) loadDurations(rep *Report) {
 		{name: "REPORTER_INTERVAL", def: "5s", dst: &c.ReporterInterval},
 		{name: "HTTP_KEEPALIVE_TIMEOUT", def: "90s", dst: &c.HTTPKeepAlive},
 		{name: "REPORTER_STALE_THRESHOLD", def: "720h", dst: &c.ReporterStaleThreshold, zeroDisables: true},
+		{name: "RPC_FAILOVER_COOLDOWN", def: "30s", dst: &c.RPCFailoverCooldown, zeroDisables: true},
 		{name: "REDIS_CACHE_TTL", def: "30s", dst: &c.RedisCacheTTL},
 		{name: "SHUTDOWN_TIMEOUT", def: "30s", dst: &c.ShutdownTimeout},
 	}
@@ -825,6 +847,61 @@ func (c *Config) loadDurations(rep *Report) {
 		default:
 			*d.dst = v
 		}
+	}
+}
+
+// loadRequestLimits reads the API request body size limit.
+func (c *Config) loadRequestLimits(rep *Report) {
+	value := envOr("MAX_REQUEST_BODY_BYTES", "1048576")
+	i := rep.add("MAX_REQUEST_BODY_BYTES", "non-negative integer; 0 disables the limit", value, false, false)
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n < 0 {
+		rep.fail(i, fmt.Errorf("MAX_REQUEST_BODY_BYTES %q must be a non-negative integer", value))
+		return
+	}
+	c.MaxRequestBodyBytes = n
+}
+
+// loadQueryCache reads the per-endpoint query result cache settings. TTLS is
+// a comma-separated list of route-pattern=duration pairs, for example
+// "/v1/stats=60s,/v1/assets=15s". Route patterns are the OpenAPI route patterns
+// the API serves (routes.go).
+func (c *Config) loadQueryCache(rep *Report) {
+	ttlValue := envOr("QUERY_CACHE_TTL", "30s")
+	i := rep.add("QUERY_CACHE_TTL", "duration; 0 disables the default cache", ttlValue, false, false)
+	ttl, err := time.ParseDuration(ttlValue)
+	if err != nil || ttl < 0 {
+		rep.fail(i, fmt.Errorf("QUERY_CACHE_TTL %q is not a non-negative duration (e.g. 30s)", ttlValue))
+	} else {
+		c.QueryCacheTTL = ttl
+	}
+
+	raw := os.Getenv("QUERY_CACHE_TTLS")
+	i = rep.add("QUERY_CACHE_TTLS", "comma-separated route=duration pairs", raw, false, false)
+	if strings.TrimSpace(raw) == "" {
+		return
+	}
+	ttls := make(map[string]time.Duration)
+	for _, pair := range strings.Split(raw, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		pattern, dur, ok := strings.Cut(pair, "=")
+		pattern, dur = strings.TrimSpace(pattern), strings.TrimSpace(dur)
+		if !ok || !strings.HasPrefix(pattern, "/") || dur == "" {
+			rep.fail(i, fmt.Errorf("QUERY_CACHE_TTLS entry %q must be a route pattern=duration pair", pair))
+			continue
+		}
+		v, err := time.ParseDuration(dur)
+		if err != nil || v < 0 {
+			rep.fail(i, fmt.Errorf("QUERY_CACHE_TTLS %s: %q is not a non-negative duration", pattern, dur))
+			continue
+		}
+		ttls[pattern] = v
+	}
+	if len(ttls) > 0 {
+		c.QueryCacheTTLs = ttls
 	}
 }
 

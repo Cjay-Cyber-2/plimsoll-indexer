@@ -94,6 +94,7 @@ func setBase(t *testing.T) {
 		"RATE_LIMIT_KEY_RPM", "RATE_LIMIT_PER_KEY_RPM", "RATE_LIMIT_KEY_PER_MINUTE",
 		"RATE_LIMIT_PER_KEY_PER_MINUTE", "RATE_LIMIT_MAX_PER_KEY",
 		"RATE_LIMIT_WINDOW", "RATE_LIMIT_PERIOD",
+		"RPC_FAILOVER_COOLDOWN", "MAX_REQUEST_BODY_BYTES", "QUERY_CACHE_TTL", "QUERY_CACHE_TTLS",
 	} {
 		t.Setenv(k, "")
 	}
@@ -988,6 +989,52 @@ func TestEnvExampleDocumentsEveryVariable(t *testing.T) {
 	for _, f := range report.Fields {
 		if !strings.Contains(file, f.Name+"=") {
 			t.Errorf(".env.example does not document %s", f.Name)
+		}
+	}
+}
+
+func TestRequestLimitsAndQueryCache(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.MaxRequestBodyBytes != 1<<20 {
+		t.Errorf("MaxRequestBodyBytes = %d, want 1 MiB", got.MaxRequestBodyBytes)
+	}
+	if got.QueryCacheTTL != 30*time.Second {
+		t.Errorf("QueryCacheTTL = %s, want 30s", got.QueryCacheTTL)
+	}
+	if got.RPCFailoverCooldown != 30*time.Second {
+		t.Errorf("RPCFailoverCooldown = %s, want 30s", got.RPCFailoverCooldown)
+	}
+
+	setBase(t)
+	t.Setenv("MAX_REQUEST_BODY_BYTES", "2048")
+	t.Setenv("QUERY_CACHE_TTL", "15s")
+	t.Setenv("QUERY_CACHE_TTLS", "/v1/stats=60s, /v1/assets=0s")
+	t.Setenv("RPC_FAILOVER_COOLDOWN", "0")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.MaxRequestBodyBytes != 2048 || got.QueryCacheTTL != 15*time.Second || got.RPCFailoverCooldown != 0 {
+		t.Fatalf("unexpected limits: body=%d ttl=%s cooldown=%s", got.MaxRequestBodyBytes, got.QueryCacheTTL, got.RPCFailoverCooldown)
+	}
+	if got.QueryCacheTTLs["/v1/stats"] != time.Minute || got.QueryCacheTTLs["/v1/assets"] != 0 {
+		t.Fatalf("QueryCacheTTLs = %v", got.QueryCacheTTLs)
+	}
+
+	for _, tc := range []struct{ name, value string }{
+		{"MAX_REQUEST_BODY_BYTES", "-1"},
+		{"QUERY_CACHE_TTL", "nope"},
+		{"QUERY_CACHE_TTLS", "bad-pattern"},
+		{"RPC_FAILOVER_COOLDOWN", "-1s"},
+	} {
+		setBase(t)
+		t.Setenv(tc.name, tc.value)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), tc.name) {
+			t.Errorf("%s=%q: want an error naming it, got %v", tc.name, tc.value, err)
 		}
 	}
 }

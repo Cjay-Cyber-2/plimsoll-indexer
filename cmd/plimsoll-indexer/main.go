@@ -325,6 +325,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		StartLedger:            cfg.StartLedger,
 		Workers:                cfg.IngestWorkers,
 		ReporterStaleThreshold: cfg.ReporterStaleThreshold,
+		FailoverCooldown:       cfg.RPCFailoverCooldown,
 		Events:                 cfg.EventFilter,
 		Log:                    ingestLog,
 	}
@@ -343,15 +344,16 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	// before the API starts answering.
 	reportersLog := loggers.ingest.With("job", "reporters")
 	reporterIngester := &worker.Ingester{
-		RPC:         rpc,
-		RPCs:        rpcClients,
-		RPCURLs:     cfg.RPCURLs,
-		Store:       db,
-		ContractIDs: []string{cfg.ReporterRegistryID},
-		RegistryID:  cfg.ReporterRegistryID,
-		StartLedger: cfg.StartLedger,
-		Events:      cfg.EventFilter,
-		Log:         reportersLog,
+		RPC:              rpc,
+		RPCs:             rpcClients,
+		RPCURLs:          cfg.RPCURLs,
+		Store:            db,
+		ContractIDs:      []string{cfg.ReporterRegistryID},
+		RegistryID:       cfg.ReporterRegistryID,
+		StartLedger:      cfg.StartLedger,
+		FailoverCooldown: cfg.RPCFailoverCooldown,
+		Events:           cfg.EventFilter,
+		Log:              reportersLog,
 	}
 	if err := reporterIngester.RunReporters(ctx); err != nil {
 		reportersLog.Error("initial reporter ingest failed", "err", err)
@@ -485,8 +487,10 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 			LedgerID:     cfg.CoverageLedgerID,
 			RepostAfter:  cfg.RepostAfter,
 			DecimalCheck: cfg.DecimalCheckEnabled,
-			Log:          posterLog,
-			Now:          time.Now,
+			// #275: one transaction per asset unless the operator opts in.
+			MaxPostsPerBatch: int(cfg.PosterMaxBatch),
+			Log:              posterLog,
+			Now:              time.Now,
 		}
 		if observations != nil {
 			poster.Metrics = observations
@@ -532,6 +536,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 			ReporterRegistryID: cfg.ReporterRegistryID,
 		},
 		CORS:                 cfg.CORSOrigins,
+		ReporterInterval:     cfg.ReporterStaleThreshold,
 		Log:                  loggers.api.With("component", "api"),
 		Now:                  time.Now,
 		Build:                build,
@@ -548,9 +553,14 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		Changelog:            changes,
 		Events:               hub,
 		// Closing ctx ends live streams so shutdown does not wait on them.
-		Done:    ctx.Done(),
-		Gauges:  gauges,
-		Metrics: observations,
+		Done:                ctx.Done(),
+		Gauges:              gauges,
+		Metrics:             observations,
+		MaxRequestBodyBytes: cfg.MaxRequestBodyBytes,
+		Cache: api.NewResponseCache(api.CacheConfig{
+			DefaultTTL: cfg.QueryCacheTTL,
+			TTLs:       cfg.QueryCacheTTLs,
+		}),
 	}
 	if cfg.RateLimitEnabled && (cfg.RateLimitPerIP > 0 || cfg.RateLimitPerKey > 0) {
 		apiServer.RateLimit = api.NewRateLimiter(api.RateLimitConfig{

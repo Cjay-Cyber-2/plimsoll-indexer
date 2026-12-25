@@ -70,6 +70,11 @@ INSERT INTO coverage_webhook_deliveries (webhook_id, payload) SELECT id, '{}' FR
 INSERT INTO materialized_view_refreshes (view_name, is_concurrent, triggered_by, started_at, duration_ms)
     VALUES ('latest_coverage', true, 'api', '2026-10-02T05:00:00Z', 42);
 INSERT INTO webhook_delivery_queue (url, payload, next_retry_at) VALUES ('https://receiver.example/a', '{}', '2026-10-02T06:00:00Z');
+INSERT INTO audit_trail (actor, action, entity_type, entity_id, details)
+    VALUES ('admin', 'webhook.create', 'webhook', '1', '{"url":"https://receiver.example/a"}');
+
+INSERT INTO surplus_distributions (sac, event_id, group_id, coverage_bps, floor_bps, surplus_bps, surplus_amount, supply_amount, reserve_amount, tier, as_of, ledger, closed_at) VALUES
+    ('CSAC1', 'surplus-event-1', 'group-1', 9800, 9100, 700, '700', '10000', '9800', 2, '2026-10-02T04:00:00Z', 121, '2026-10-02T04:00:05Z');
 
 INSERT INTO asset_aliases (old_sac, new_sac, aliased_ledger, aliased_at, tx_hash, event_id) VALUES
     ('CSAC1', 'CSAC2', 110, '2026-10-02T01:00:00Z', 'alias-tx-1', 'seed-alias-1');

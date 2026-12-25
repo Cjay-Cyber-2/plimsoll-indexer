@@ -76,4 +76,13 @@ INSERT INTO audit_trail (actor, action, entity_type, entity_id, details)
 INSERT INTO surplus_distributions (sac, event_id, group_id, coverage_bps, floor_bps, surplus_bps, surplus_amount, supply_amount, reserve_amount, tier, as_of, ledger, closed_at) VALUES
     ('CSAC1', 'surplus-event-1', 'group-1', 9800, 9100, 700, '700', '10000', '9800', 2, '2026-10-02T04:00:00Z', 121, '2026-10-02T04:00:05Z');
 
+INSERT INTO asset_aliases (old_sac, new_sac, aliased_ledger, aliased_at, tx_hash, event_id) VALUES
+    ('CSAC1', 'CSAC2', 110, '2026-10-02T01:00:00Z', 'alias-tx-1', 'seed-alias-1');
+INSERT INTO asset_freezes (sac, frozen, reason, frozen_by, frozen_ledger, frozen_at, frozen_tx_hash, event_id) VALUES
+    ('CSAC1', true, 'migrated', 'GADMIN', 111, '2026-10-02T02:00:00Z', 'freeze-tx-1', 'seed-freeze-1');
+INSERT INTO asset_tags (sac, tags, updated_ledger, updated_at, event_id) VALUES
+    ('CSAC1', ARRAY['stablecoin', 'fiat'], 112, '2026-10-02T03:00:00Z', 'seed-tags-1');
+INSERT INTO anomaly_email_runs (window_end, window_start, status, attempts, locked_until, provider, recipients, anomalies, message_id, started_at, finished_at) VALUES
+    ('2026-10-02T08:00:00Z', '2026-10-01T08:00:00Z', 'sent', 1, '2026-10-02T08:05:00Z', 'sendgrid', 2, 3, 'msg-1', '2026-10-02T08:00:01Z', '2026-10-02T08:00:03Z');
+
 REFRESH MATERIALIZED VIEW latest_coverage;

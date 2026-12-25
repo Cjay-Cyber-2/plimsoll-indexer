@@ -65,7 +65,7 @@ func TestDecodeDisputeRejectsMissingHold(t *testing.T) {
 	}
 }
 
-func TestDecodeBondEvents(t *testing.T) {
+func TestDecodeDisputeBondEvents(t *testing.T) {
 	sac, watcher := check(t)(AddressVal(cAddr)), check(t)(AddressVal(gAddr))
 	asOf := u64(1_790_000_000)
 	amount := check(t)(I128Val(big.NewInt(250_0000000)))

@@ -20,6 +20,14 @@ INSERT INTO reserve_reports (event_id, sac, tier, amount, as_of, reporter, doc_h
     ('report-1', 'CSAC1', 1, 9000000000000, '2026-10-01T12:00:00Z', 'GREPORTER', 'doc-1', 'https://issuer.example/1', 112, '2026-10-02T01:00:00Z', 'tx-3'),
     ('report-2', 'CSAC1', 1, 9100000000000, '2026-10-02T12:00:00Z', 'GREPORTER', 'doc-2', 'https://issuer.example/2', 122, '2026-10-03T01:00:00Z', 'tx-4'),
     ('report-3', 'CSAC1', 3, 9100000000000, '2026-10-02T12:00:00Z', 'GAUDITOR', 'doc-2', '', 123, '2026-10-03T02:00:00Z', 'tx-5');
+-- Rows for the current month and the next two, whose partitions 0017 always
+-- creates (now, now+1, now+2); posted_at is relative to now so every one of
+-- those partitions holds a row however much time has passed since this file
+-- was written (TestProductionSeedFillsEveryTable).
+INSERT INTO reserve_reports (event_id, sac, tier, amount, as_of, reporter, doc_hash, doc_uri, posted_ledger, posted_at, tx_hash) VALUES
+    ('report-part-0', 'CSAC1', 1, 9000000000000, '2026-10-01T12:00:00Z', 'GREPORTER', 'doc-p0', 'https://issuer.example/p0', 130, (date_trunc('month', now() AT TIME ZONE 'UTC') + interval '2 days') AT TIME ZONE 'UTC', 'tx-p0'),
+    ('report-part-1', 'CSAC1', 1, 9000000000000, '2026-10-01T12:00:00Z', 'GREPORTER', 'doc-p1', 'https://issuer.example/p1', 131, (date_trunc('month', now() AT TIME ZONE 'UTC') + interval '1 month 2 days') AT TIME ZONE 'UTC', 'tx-p1'),
+    ('report-part-2', 'CSAC1', 1, 9000000000000, '2026-10-01T12:00:00Z', 'GREPORTER', 'doc-p2', 'https://issuer.example/p2', 132, (date_trunc('month', now() AT TIME ZONE 'UTC') + interval '2 months 2 days') AT TIME ZONE 'UTC', 'tx-p2');
 INSERT INTO raw_events (id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr) VALUES
     ('supply-1', 'CLEDGER', 111, '2026-10-02T00:00:00Z', 'tx-1', '{AAAA}', 'AAAA'),
     ('report-1', 'CLEDGER', 112, NULL, 'tx-3', '{AAAA,BBBB}', 'AAAA');

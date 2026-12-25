@@ -54,6 +54,10 @@ INSERT INTO coverage_bonds (reporter, balance, total_deposited, total_forfeited,
 
 INSERT INTO disputes (event_id, sac, report_as_of, reporter, disputer, status, opened_ledger, opened_at)
     VALUES ('dispute-1', 'CSAC1', '2026-10-01T12:00:00Z', 'GREPORTER', 'GDISPUTER', 'open', 118, '2026-10-02T03:00:00Z');
+INSERT INTO dispute_bonds (locked_event_id, sac, report_as_of, disputer, amount, status, locked_ledger, locked_at, locked_tx_hash)
+    VALUES ('bond-lock-1', 'CSAC1', '2026-10-01T12:00:00Z', 'GDISPUTER', 100000000, 'locked', 118, '2026-10-02T03:00:00Z', 'tx-bond');
+INSERT INTO event_dlq (event_id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr, last_error, attempts)
+    VALUES ('dlq-event-1', 'CLEDGER', 119, '2026-10-02T03:00:05Z', 'tx-dlq', '{AAAA}', 'AAAA', 'missing field "amount"', 1);
 INSERT INTO watcher_subscriptions (sac, reporter, as_of, disputer, status, opened_ledger, opened_at)
     VALUES ('CSAC1', 'GREPORTER', '2026-10-01T12:00:00Z', 'GDISPUTER', 'open', 118, '2026-10-02T03:00:00Z');
 INSERT INTO vaults (sac, vault_address, reserve_balance, threshold_bps) VALUES ('CSAC1', 'CVAULT', 7500000000, 10000);

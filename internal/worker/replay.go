@@ -102,7 +102,8 @@ func (r *Replayer) Run(ctx context.Context, from, to uint32, dryRun bool) (store
 			}
 			ev, err := r.Events.Decode(e)
 			if err != nil {
-				return total, err
+				page = append(page, soroban.NewFailedEvent(e, err))
+				continue
 			}
 			if ev != nil {
 				page = append(page, ev)

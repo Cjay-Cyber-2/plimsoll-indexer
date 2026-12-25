@@ -792,3 +792,32 @@ func TestFailoverSkipsEndpointDuringCooldown(t *testing.T) {
 		t.Fatalf("currentRPC = %d, want 1", in.currentRPC)
 	}
 }
+
+func TestDecodePageDeadLettersMalformedEvent(t *testing.T) {
+	page := supplyPostedPage(t)
+	bad := page[0]
+	bad.ID = "bad-event"
+	bad.ValueXDR = "not-valid-xdr"
+	page = append(page, bad)
+
+	raw, decoded, err := decodePage(page, soroban.EventFilter{})
+	if err != nil {
+		t.Fatalf("decodePage: %v", err)
+	}
+	if len(raw) != 2 {
+		t.Fatalf("raw = %d, want 2", len(raw))
+	}
+	if len(decoded) != 2 {
+		t.Fatalf("decoded = %d, want 2", len(decoded))
+	}
+	if _, ok := decoded[0].(soroban.SupplyPosted); !ok {
+		t.Fatalf("first event = %T, want SupplyPosted", decoded[0])
+	}
+	failed, ok := decoded[1].(soroban.FailedEvent)
+	if !ok {
+		t.Fatalf("second event = %T, want FailedEvent", decoded[1])
+	}
+	if failed.Raw.ID != "bad-event" || failed.Error == "" || failed.Ledger != uint32(bad.Ledger) {
+		t.Errorf("failed event = %+v", failed)
+	}
+}

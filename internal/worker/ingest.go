@@ -356,6 +356,10 @@ func (in *Ingester) countEvents(events []any) {
 			metrics.EventsIngestedTotal.WithLabelValues("reporter_revoked").Inc()
 		case soroban.StakeChanged:
 			metrics.EventsIngestedTotal.WithLabelValues("stake_changed").Inc()
+		case soroban.BondLocked:
+			metrics.EventsIngestedTotal.WithLabelValues("bond_locked").Inc()
+		case soroban.BondReleased:
+			metrics.EventsIngestedTotal.WithLabelValues("bond_released").Inc()
 		}
 	}
 }
@@ -543,11 +547,14 @@ func decodePage(events []protocol.EventInfo, filter soroban.EventFilter) ([]soro
 	raw := make([]soroban.RawEvent, 0, len(events))
 	decoded := make([]any, 0, len(events))
 	for _, e := range events {
+		raw = append(raw, soroban.NewRawEvent(e))
 		ev, err := filter.Decode(e)
 		if err != nil {
-			return nil, nil, err
+			// Keep the event raw and carry it to the dead letter queue, so one
+			// malformed event cannot wedge the ingest cursor (#306).
+			decoded = append(decoded, soroban.NewFailedEvent(e, err))
+			continue
 		}
-		raw = append(raw, soroban.NewRawEvent(e))
 		if ev != nil {
 			decoded = append(decoded, ev)
 		}

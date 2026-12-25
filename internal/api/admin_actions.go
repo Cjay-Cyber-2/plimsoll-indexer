@@ -2,6 +2,8 @@ package api
 
 import (
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/stellar/go-stellar-sdk/strkey"
@@ -10,6 +12,46 @@ import (
 )
 
 const codeInvalidContract = "invalid_contract"
+
+// auditTrail lists the audit trail of data mutations newest first.
+func (s *Server) auditTrail(w http.ResponseWriter, r *http.Request) {
+	if s.WebhookAdminToken == "" {
+		writeError(w, http.StatusServiceUnavailable, codeWebhooksNotConfigured, "audit trail is not configured")
+		return
+	}
+	if !s.authorizeWebhookAdmin(w, r) {
+		return
+	}
+	limit, ok := parseLimit(w, r)
+	if !ok {
+		return
+	}
+	filter := store.AuditFilter{
+		Actor:      strings.TrimSpace(r.URL.Query().Get("actor")),
+		Action:     strings.TrimSpace(r.URL.Query().Get("action")),
+		EntityType: strings.TrimSpace(r.URL.Query().Get("entity_type")),
+		EntityID:   strings.TrimSpace(r.URL.Query().Get("entity_id")),
+		Limit:      limit,
+	}
+	if after := strings.TrimSpace(r.URL.Query().Get("after")); after != "" {
+		id, err := strconv.ParseInt(after, 10, 64)
+		if err != nil || id < 0 {
+			writeErrorDetails(w, http.StatusBadRequest, codeInvalidCursor,
+				"after must be a non-negative integer", map[string]any{"parameter": "after", "value": after})
+			return
+		}
+		filter.AfterID = id
+	}
+	entries, err := s.Store.ListAuditTrail(r.Context(), filter)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if entries == nil {
+		entries = []store.AuditEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
 
 type timeLockedActionJSON struct {
 	Contract     string  `json:"contract"`
@@ -35,6 +77,25 @@ type timeLockedActionsJSON struct {
 	Status       string                 `json:"status"`
 	LatestLedger uint32                 `json:"latest_ledger"`
 	Actions      []timeLockedActionJSON `json:"actions"`
+}
+
+type governanceVoteJSON struct {
+	ID                 string  `json:"id"`
+	Contract           string  `json:"contract"`
+	ContractName       *string `json:"contract_name"`
+	Action             string  `json:"action"`
+	WasmHash           string  `json:"wasm_hash"`
+	ProposedLedger     uint32  `json:"proposed_ledger"`
+	ProposedAt         string  `json:"proposed_at"`
+	ProposedTxHash     string  `json:"proposed_tx_hash"`
+	ExecutableAtLedger uint32  `json:"executable_at_ledger"`
+	Ready              bool    `json:"ready"`
+	LedgersRemaining   uint32  `json:"ledgers_remaining"`
+}
+
+type governanceVotesJSON struct {
+	LatestLedger uint32               `json:"latest_ledger"`
+	Votes        []governanceVoteJSON `json:"votes"`
 }
 
 // contractName names the Plimsoll contract at id, nil for any other.
@@ -143,6 +204,50 @@ func (s *Server) timeLockedActions(w http.ResponseWriter, r *http.Request) {
 			item.Ready, item.LedgersRemaining = &ready, &remaining
 		}
 		out.Actions = append(out.Actions, item)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// governanceVotes lists active upgrade proposals as governance votes. Upgrade
+// proposals are the contracts' only time-locked governance actions today.
+func (s *Server) governanceVotes(w http.ResponseWriter, r *http.Request) {
+	limit, ok := parseLimit(w, r)
+	if !ok {
+		return
+	}
+	actions, err := s.Store.TimeLockedActions(r.Context(), store.ActionPending, "", limit)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	latest, err := s.scannedLedger(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	out := governanceVotesJSON{
+		LatestLedger: latest,
+		Votes:        make([]governanceVoteJSON, 0, len(actions)),
+	}
+	for _, a := range actions {
+		ready := latest >= a.ExecutableAtLedger
+		var remaining uint32
+		if !ready {
+			remaining = a.ExecutableAtLedger - latest
+		}
+		out.Votes = append(out.Votes, governanceVoteJSON{
+			ID:                 a.ProposedEventID,
+			Contract:           a.Contract,
+			ContractName:       s.contractName(a.Contract),
+			Action:             a.Action,
+			WasmHash:           a.WasmHash,
+			ProposedLedger:     a.ProposedLedger,
+			ProposedAt:         a.ProposedAt.UTC().Format(time.RFC3339),
+			ProposedTxHash:     a.ProposedTxHash,
+			ExecutableAtLedger: a.ExecutableAtLedger,
+			Ready:              ready,
+			LedgersRemaining:   remaining,
+		})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

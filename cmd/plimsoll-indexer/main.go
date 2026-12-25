@@ -65,14 +65,11 @@ func main() {
 			os.Exit(runHealthcheck())
 		case "keygen":
 			os.Exit(runKeygenCommand(args))
-		case "migrate":
-			os.Exit(runMigrateCommand(args, os.Stdout, os.Stderr))
-		case "reindex":
-			os.Exit(runReindexCommand(args))
-		case "backfill":
-			os.Exit(runBackfillCommand(args))
-		case "backfill-event-type":
-			os.Exit(runBackfillEventTypeCommand(args))
+		}
+		// Batch subcommands do a piece of work and end; runBatch pushes their
+		// metrics when PUSHGATEWAY_URL is set, since no scrape would catch them.
+		if command, ok := batchCommands[os.Args[1]]; ok {
+			os.Exit(runBatch(os.Args[1], os.Stderr, func() int { return command(args) }))
 		}
 	}
 

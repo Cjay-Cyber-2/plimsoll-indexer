@@ -18,8 +18,8 @@ import (
 // rather than discovering at send time that the summary cannot go out.
 const (
 	AnomalyEmailProviderEnv  = "ANOMALY_EMAIL_PROVIDER"
-	AnomalyEmailAPIKeyEnv    = "ANOMALY_EMAIL_API_KEY"
-	AnomalyEmailAPIKeyFile   = "ANOMALY_EMAIL_API_KEY_FILE"
+	AnomalyEmailAPIKeyEnv    = "ANOMALY_EMAIL_API_KEY"      //nolint:gosec // G101: env var name, not a credential
+	AnomalyEmailAPIKeyFile   = "ANOMALY_EMAIL_API_KEY_FILE" //nolint:gosec // G101: env var name, not a credential
 	AnomalyEmailFromEnv      = "ANOMALY_EMAIL_FROM"
 	AnomalyEmailToEnv        = "ANOMALY_EMAIL_TO"
 	AnomalyEmailSendAtEnv    = "ANOMALY_EMAIL_SEND_AT"

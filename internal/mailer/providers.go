@@ -77,11 +77,11 @@ func (s *sendGrid) Send(ctx context.Context, m Message) (string, error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+s.apiKey)
 	req.Header.Set("Content-Type", "application/json")
-	resp, _, err := do(s.client, req, SendGrid)
+	hdr, _, err := do(s.client, req, SendGrid)
 	if err != nil {
 		return "", err
 	}
-	return resp.Header.Get("X-Message-Id"), nil
+	return hdr.Get("X-Message-Id"), nil
 }
 
 // mailgun sends through Mailgun's Messages API:

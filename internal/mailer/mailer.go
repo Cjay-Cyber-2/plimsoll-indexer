@@ -147,7 +147,10 @@ func (m Message) Validate() error {
 
 // do sends req and returns the start of the response body for a 2xx status.
 // Any other status is an error quoting the start of the body.
-func do(client *http.Client, req *http.Request, provider string) (*http.Response, []byte, error) {
+// do sends req, reads the (size-limited) response body and closes it, then
+// returns the response headers and body. It returns the headers rather than the
+// *http.Response so callers never hold an already-closed body open.
+func do(client *http.Client, req *http.Request, provider string) (http.Header, []byte, error) {
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: send: %w", provider, redactURLError(err))
@@ -164,7 +167,7 @@ func do(client *http.Client, req *http.Request, provider string) (*http.Response
 		}
 		return nil, nil, fmt.Errorf("%s: %s: %s", provider, resp.Status, detail)
 	}
-	return resp, body, nil
+	return resp.Header, body, nil
 }
 
 // redactURLError drops the request URL from a transport error. The URLs used

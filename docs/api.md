@@ -1,5 +1,17 @@
 # API response conventions
 
+## Request tracing and CORS
+
+Every response carries `X-Request-ID` and `X-Correlation-ID` with the request's
+correlation id. If a request sends `X-Request-ID` or `X-Correlation-ID` with a
+valid value, the server keeps it; otherwise it generates one. All log entries
+written while handling the request include `request_id` and `correlation_id`.
+
+CORS allows the origins in `CORS_ORIGINS` (or any origin with `*`). Preflight
+responses allow `Authorization`, `Content-Type`, `X-Request-ID` and
+`X-Correlation-ID`, and expose `X-Total-Count`, `X-Request-ID` and
+`X-Correlation-ID`.
+
 The HTTP response schemas are defined in [`openapi.yaml`](../internal/api/openapi.yaml).
 
 ## API versions

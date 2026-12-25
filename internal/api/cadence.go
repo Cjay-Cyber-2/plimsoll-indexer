@@ -77,7 +77,7 @@ func (s *Server) cadence(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := reader.ReporterCadence(r.Context(), address)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 
@@ -119,7 +119,7 @@ func (s *Server) cadence(w http.ResponseWriter, r *http.Request) {
 func (s *Server) requireReporter(w http.ResponseWriter, r *http.Request, address string) bool {
 	list, err := s.Store.Reporters(r.Context(), true)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return false
 	}
 	for _, rep := range list {

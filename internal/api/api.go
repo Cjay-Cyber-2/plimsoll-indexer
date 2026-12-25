@@ -284,7 +284,7 @@ func (s *Server) Handler() http.Handler {
 	if s.RateLimit != nil {
 		h = s.RateLimit.Middleware(h)
 	}
-	return s.compress(s.cors(errorEnvelope(h)))
+	return s.tracing(s.compress(s.cors(errorEnvelope(h))))
 }
 
 func (s *Server) limitRequestBody(next http.Handler) http.Handler {
@@ -321,15 +321,16 @@ func (s *Server) compress(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		logger := s.logger(r)
 		cw := &compressionWriter{
 			ResponseWriter: w,
 			encoding:       acceptedEncoding(strings.Join(r.Header.Values("Accept-Encoding"), ",")),
-			logger:         s.Log,
+			logger:         logger,
 			method:         r.Method,
 		}
 		next.ServeHTTP(cw, r)
-		if err := cw.finish(); err != nil && s.Log != nil {
-			s.Log.Error("write compressed API response", "err", err)
+		if err := cw.finish(); err != nil {
+			logger.Error("write compressed API response", "err", err)
 		}
 	})
 }
@@ -662,7 +663,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	if s.Gauges != nil {
 		if err := s.Gauges.WritePrometheus(w); err != nil {
-			s.Log.Error("write metrics", "err", err)
+			s.logger(r).Error("write metrics", "err", err)
 			return
 		}
 	}
@@ -676,7 +677,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		metrics.IngestLastEventAgeSeconds.Set(s.Now().Sub(p.EventAt).Seconds())
 	}
 	if err := s.Metrics.WritePrometheus(w); err != nil {
-		s.Log.Error("write metrics", "err", err)
+		s.logger(r).Error("write metrics", "err", err)
 	}
 }
 
@@ -688,10 +689,10 @@ func (s *Server) openAPI(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write(openAPISpec)
 }
 
-func (s *Server) openAPIJSON(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) openAPIJSON(w http.ResponseWriter, r *http.Request) {
 	spec, err := OpenAPIDocumentJSON()
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -833,7 +834,7 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	hasNext := false
@@ -849,19 +850,19 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 	}
 	supplies, err := s.Store.LatestSupplies(r.Context(), sacs)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	reports, err := s.Store.LatestReportsBySAC(r.Context(), sacs)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	out := make([]assetJSON, 0, len(assets))
 	for _, a := range assets {
 		doc, err := s.assembleWithData(r.Context(), a, supplies[a.SAC], reports[a.SAC], minTier)
 		if err != nil {
-			s.fail(w, err)
+			s.fail(w, r, err)
 			return
 		}
 		out = append(out, doc)
@@ -895,7 +896,7 @@ func (s *Server) searchAssets(w http.ResponseWriter, r *http.Request) {
 	}
 	assets, err := s.Store.SearchAssets(r.Context(), q)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	if len(assets) > 20 {
@@ -905,7 +906,7 @@ func (s *Server) searchAssets(w http.ResponseWriter, r *http.Request) {
 	for _, a := range assets {
 		aj, err := s.assemble(r.Context(), a, minTier)
 		if err != nil {
-			s.fail(w, err)
+			s.fail(w, r, err)
 			return
 		}
 		out = append(out, aj)
@@ -975,7 +976,7 @@ func (s *Server) listIssuers(w http.ResponseWriter, r *http.Request) {
 	for scanned < issuerScanLimit {
 		page, err := s.issuerPage(r.Context(), limit+1, afterCount, afterAddress)
 		if err != nil {
-			s.fail(w, err)
+			s.fail(w, r, err)
 			return
 		}
 		pageFull = len(page) == limit+1
@@ -984,7 +985,7 @@ func (s *Server) listIssuers(w http.ResponseWriter, r *http.Request) {
 		}
 		entries, err := s.issuerEntries(r.Context(), page)
 		if err != nil {
-			s.fail(w, err)
+			s.fail(w, r, err)
 			return
 		}
 		stopped := false
@@ -1166,12 +1167,12 @@ func (s *Server) getAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	aj, err := s.assemble(r.Context(), a, minTier)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	s.writeConditionalJSON(w, r, http.StatusOK, aj)
@@ -1202,7 +1203,7 @@ func (s *Server) headAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -1216,7 +1217,7 @@ func (s *Server) batchCoverage(w http.ResponseWriter, r *http.Request) {
 
 	data, err := s.Store.BatchCoverage(r.Context(), sacs)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	out := make([]batchCoverageItemJSON, 0, len(sacs))
@@ -1323,12 +1324,12 @@ func (s *Server) supplyHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	total, err := s.Store.SupplyHistoryCount(r.Context(), sac)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	list, err := s.Store.SupplyHistory(r.Context(), sac, limit)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	out := make([]*supplyJSON, 0, len(list))
@@ -1361,12 +1362,12 @@ func (s *Server) reportHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	total, err := s.Store.ReportHistoryCount(r.Context(), sac)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	list, err := s.Store.ReportHistory(r.Context(), sac, limit)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	out := make([]*reportJSON, 0, len(list))
@@ -1401,7 +1402,7 @@ func (s *Server) tierHistory(w http.ResponseWriter, r *http.Request) {
 		reports, err = s.Store.ReportHistory(r.Context(), sac, 1000)
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	transitions := coverage.TierHistory(reports, minTier)
@@ -1453,12 +1454,12 @@ func (s *Server) covered(w http.ResponseWriter, r *http.Request) {
 	}
 	sp, err := s.Store.LatestSupply(r.Context(), sac)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	reports, err := s.Store.LatestReports(r.Context(), sac)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	covered, reason := coverage.CoverageStatus(sp, reports, minTier, s.Now(), minBps, maxAge)
@@ -1499,12 +1500,12 @@ func (s *Server) coverageSeries(w http.ResponseWriter, r *http.Request) {
 	}
 	supply, err := s.Store.SeriesSupply(r.Context(), sac, from, to)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	reports, err := s.Store.SeriesReports(r.Context(), sac, from, to)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	points := coverage.Series(supply, reports, minTier, from, to, interval)
@@ -1536,7 +1537,7 @@ func (s *Server) getAssetVault(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	balance := "0"
@@ -1564,7 +1565,7 @@ func (s *Server) reportExport(w http.ResponseWriter, r *http.Request) {
 
 	page, err := s.Store.ReportExportPage(r.Context(), sac, from, to, nil, reportExportPageSize)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 
@@ -1572,7 +1573,7 @@ func (s *Server) reportExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="reports-`+sac+`.csv"`)
 	writer := csv.NewWriter(w)
 	if err := writer.Write([]string{"ledger", "timestamp", "reporter", "bps", "tier", "doc_uri"}); err != nil {
-		s.Log.Error("write report export", "err", err)
+		s.logger(r).Error("write report export", "err", err)
 		return
 	}
 
@@ -1592,7 +1593,7 @@ func (s *Server) reportExport(w http.ResponseWriter, r *http.Request) {
 				row.DocURI,
 			}
 			if err := writer.Write(record); err != nil {
-				s.Log.Error("write report export", "err", err)
+				s.logger(r).Error("write report export", "err", err)
 				return
 			}
 		}
@@ -1603,13 +1604,13 @@ func (s *Server) reportExport(w http.ResponseWriter, r *http.Request) {
 		cursor = &next
 		page, err = s.Store.ReportExportPage(r.Context(), sac, from, to, cursor, reportExportPageSize)
 		if err != nil {
-			s.Log.Error("read report export page", "err", err)
+			s.logger(r).Error("read report export page", "err", err)
 			return
 		}
 	}
 	writer.Flush()
 	if err := writer.Error(); err != nil {
-		s.Log.Error("flush report export", "err", err)
+		s.logger(r).Error("flush report export", "err", err)
 	}
 }
 
@@ -1625,7 +1626,7 @@ func (s *Server) getIssuerToml(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	snap.FetchedAt = snap.FetchedAt.UTC()
@@ -1645,12 +1646,12 @@ func (s *Server) coverageNow(w http.ResponseWriter, r *http.Request) {
 	}
 	supplies, err := s.Store.LatestSupplies(r.Context(), []string{sac})
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	reportsBySAC, err := s.Store.LatestReportsBySAC(r.Context(), []string{sac})
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	res := coverage.Compute(supplies[sac], reportsBySAC[sac], coverage.TierTranscribed)
@@ -1693,7 +1694,7 @@ func (s *Server) auditHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	events, err := s.Store.AuditHistory(r.Context(), sac, after, limit+1)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	hasMore := len(events) > limit
@@ -1743,7 +1744,7 @@ func (s *Server) reporters(w http.ResponseWriter, r *http.Request) {
 	withDeleted := includeDeleted != nil && *includeDeleted || active != nil && !*active
 	list, err := s.Store.Reporters(r.Context(), withDeleted)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	filtered := make([]coverage.Reporter, 0, len(list))
@@ -1767,7 +1768,7 @@ func (s *Server) reporters(w http.ResponseWriter, r *http.Request) {
 		out = append(out, toReporter(rep))
 	}
 	if err := s.attachAnchors(r.Context(), out); err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	body := map[string]any{"reporters": out}
@@ -1801,7 +1802,7 @@ func (s *Server) reporterContributions(w http.ResponseWriter, r *http.Request) {
 	// Get all reserve reports for this reporter using the store
 	reports, err := s.Store.ReporterReports(r.Context(), address)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 
@@ -1834,7 +1835,7 @@ func (s *Server) reporterContributions(w http.ResponseWriter, r *http.Request) {
 		return sacs
 	}())
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 
@@ -1948,7 +1949,7 @@ func (s *Server) suspendReporter(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, codeReporterNotFound, "active reporter not found")
 			return
 		}
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1982,7 +1983,7 @@ func (s *Server) coveredAssets(w http.ResponseWriter, r *http.Request) {
 
 	assets, err := s.Store.ListAssets(r.Context())
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	sacs := make([]string, 0, len(assets))
@@ -1991,12 +1992,12 @@ func (s *Server) coveredAssets(w http.ResponseWriter, r *http.Request) {
 	}
 	supplies, err := s.Store.LatestSupplies(r.Context(), sacs)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	reports, err := s.Store.LatestReportsBySAC(r.Context(), sacs)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	matched := make([]coverage.Asset, 0, len(assets))
@@ -2011,7 +2012,7 @@ func (s *Server) coveredAssets(w http.ResponseWriter, r *http.Request) {
 	for _, a := range page {
 		doc, err := s.assembleWithData(r.Context(), a, supplies[a.SAC], reports[a.SAC], minTier)
 		if err != nil {
-			s.fail(w, err)
+			s.fail(w, r, err)
 			return
 		}
 		out = append(out, doc)
@@ -2024,7 +2025,7 @@ func (s *Server) coveredAssets(w http.ResponseWriter, r *http.Request) {
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	st, err := s.cachedStats(r.Context())
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	var lag int64
@@ -2064,7 +2065,7 @@ func (s *Server) disputeHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	list, err := s.Store.Disputes(r.Context(), sac, status, pageReq.Limit+1, pageReq.Offset)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	var next *int
@@ -2122,7 +2123,7 @@ func (s *Server) breakdown(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	// Served byte-for-byte so sha256(body) equals the on-chain hash.
@@ -2178,12 +2179,12 @@ func (s *Server) createWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	secret, err := webhook.GenerateSecret()
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	ciphertext, err := s.WebhookCodec.Encrypt(secret)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	created, err := s.WebhookStore.CreateWebhook(r.Context(), input.URL, webhook.SecretHash(secret), ciphertext, ownerKeyHash)
@@ -2194,7 +2195,7 @@ func (s *Server) createWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, createdWebhookJSON{
@@ -2229,7 +2230,7 @@ func (s *Server) listWebhooks(w http.ResponseWriter, r *http.Request) {
 		webhooks, err = s.WebhookStore.ListWebhooksForKey(r.Context(), ownerKeyHash)
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	out := make([]webhookJSON, 0, len(webhooks))
@@ -2262,7 +2263,7 @@ func (s *Server) listWebhookDLQ(w http.ResponseWriter, r *http.Request) {
 	}
 	_, found, err := reader.GetWebhook(r.Context(), id)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	if !found {
@@ -2271,12 +2272,12 @@ func (s *Server) listWebhookDLQ(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := reader.ListWebhookDLQ(r.Context(), id, limit)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	attempts, err := reader.ListFailedWebhookAttempts(r.Context(), id, limit)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	out := make([]webhookDLQJSON, 0, len(items))
@@ -2329,7 +2330,7 @@ func (s *Server) deleteWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -2355,7 +2356,7 @@ func (s *Server) retryWebhookDLQ(w http.ResponseWriter, r *http.Request) {
 	}
 	found, err := s.WebhookRetryer.RetryWebhookDLQ(r.Context(), webhookID, deliveryID)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	if !found {
@@ -2433,7 +2434,7 @@ func (s *Server) createCoverageWebhook(w http.ResponseWriter, r *http.Request) {
 		URL: req.URL, SAC: req.SAC, MinBps: req.MinBps, MinTier: req.MinTier,
 	})
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, wh)
@@ -2455,7 +2456,7 @@ func (s *Server) deleteCoverageWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -2524,7 +2525,7 @@ func (s *Server) requireAsset(w http.ResponseWriter, r *http.Request, sac string
 		return false
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return false
 	}
 	return true
@@ -2878,7 +2879,7 @@ func parseAuditCursor(token string) (*store.AuditCursor, bool) {
 
 // corsAllowHeaders and corsMaxAge are advertised on preflight responses.
 const (
-	corsAllowHeaders = "Authorization, Content-Type, X-Api-Key"
+	corsAllowHeaders = "Authorization, Content-Type, X-Api-Key, X-Request-ID, X-Correlation-ID"
 	corsMaxAge       = "600"
 )
 
@@ -2896,23 +2897,29 @@ func (s *Server) cors(next http.Handler) http.Handler {
 				break
 			}
 		}
+		origin := r.Header.Get("Origin")
+		allowed := wildcard
 		if wildcard {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 		} else {
 			w.Header().Add("Vary", "Origin")
-			origin := r.Header.Get("Origin")
-			for _, allowed := range s.CORS {
-				if allowed == origin {
+			for _, entry := range s.CORS {
+				if entry == origin && origin != "" {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
+					allowed = true
 					break
 				}
 			}
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Expose-Headers", "X-Total-Count")
+		if allowed {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Expose-Headers", "X-Total-Count, X-Request-ID, X-Correlation-ID")
+			if r.Method == http.MethodOptions {
+				w.Header().Set("Access-Control-Allow-Headers", corsAllowHeaders)
+				w.Header().Set("Access-Control-Max-Age", corsMaxAge)
+			}
+		}
 		if r.Method == http.MethodOptions {
-			w.Header().Set("Access-Control-Allow-Headers", corsAllowHeaders)
-			w.Header().Set("Access-Control-Max-Age", corsMaxAge)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -2920,8 +2927,8 @@ func (s *Server) cors(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) fail(w http.ResponseWriter, err error) {
-	s.Log.Error("request failed", "err", err)
+func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
+	s.logger(r).Error("request failed", "err", err)
 	writeError(w, http.StatusInternalServerError, codeInternal, "internal error")
 }
 
@@ -3042,7 +3049,7 @@ func writeErrorDetails(w http.ResponseWriter, status int, code, message string, 
 func (s *Server) writeConditionalJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
 	body, err := json.Marshal(v)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	// json.Encoder, which writeJSON uses, terminates every value with a newline;

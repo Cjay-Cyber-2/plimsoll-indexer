@@ -50,7 +50,7 @@ func (s *Server) surplus(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := reader.AssetSurplus(r.Context(), sac, limit)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	out := make([]surplusJSON, 0, len(rows))

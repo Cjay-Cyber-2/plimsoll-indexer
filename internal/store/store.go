@@ -36,7 +36,8 @@ const MaxWebhooksPerKey = 10
 var ErrWebhookLimit = errors.New("webhook endpoint limit reached")
 
 type Store struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	timeouts QueryTimeouts
 
 	// retryPolicy governs retries of operations that fail with a lost or
 	// refused database connection. Open fills it from OpenOptions; a Store
@@ -142,6 +143,9 @@ type OpenOptions struct {
 	// RetryMaxDelay caps the exponential wait between connection attempts.
 	// Zero uses DefaultRetryMaxDelay.
 	RetryMaxDelay time.Duration
+	// Timeouts are the per-query-type deadlines applied through the pool's
+	// query tracer. A zero field falls back to DefaultQueryTimeouts.
+	Timeouts QueryTimeouts
 }
 
 // RetryPolicy returns the connection retry policy described by opts.
@@ -166,6 +170,12 @@ func OpenWithPassword(ctx context.Context, url, password string) (*Store, error)
 	return OpenWithOptions(ctx, url, password, OpenOptions{})
 }
 
+// OpenWithConfig is OpenWithPassword with per-query-type timeouts. A zero
+// field in timeouts falls back to DefaultQueryTimeouts.
+func OpenWithConfig(ctx context.Context, url, password string, timeouts QueryTimeouts) (*Store, error) {
+	return OpenWithOptions(ctx, url, password, OpenOptions{Timeouts: timeouts})
+}
+
 // OpenWithOptions connects with a tuned pool and applies pending migrations
 // unless opts.SkipMigrations is set.
 func OpenWithOptions(ctx context.Context, url, password string, opts OpenOptions) (*Store, error) {
@@ -185,7 +195,7 @@ func OpenWithOptions(ctx context.Context, url, password string, opts OpenOptions
 			return fmt.Errorf("ping: %w", err)
 		}
 		if !opts.SkipMigrations {
-			if err := migrate(ctx, p, migrationsFS()); err != nil {
+			if err := migrate(withQueryType(ctx, queryTypeMigration), p, migrationsFS()); err != nil {
 				p.Close()
 				return fmt.Errorf("migrate schema: %w", err)
 			}
@@ -196,7 +206,7 @@ func OpenWithOptions(ctx context.Context, url, password string, opts OpenOptions
 	if err != nil {
 		return nil, err
 	}
-	return &Store{pool: pool, retryPolicy: policy}, nil
+	return &Store{pool: pool, timeouts: opts.Timeouts.normalized(), retryPolicy: policy}, nil
 }
 
 // OpenReadReplica connects to a replica without running migrations. The caller
@@ -229,7 +239,7 @@ func OpenReadReplicaWithOptions(ctx context.Context, url, password string, opts 
 	if err != nil {
 		return nil, err
 	}
-	return &Store{pool: pool, retryPolicy: policy}, nil
+	return &Store{pool: pool, timeouts: opts.Timeouts.normalized(), retryPolicy: policy}, nil
 }
 
 // poolConfig parses DATABASE_URL and applies the secrets-backend password, if
@@ -248,6 +258,7 @@ func poolConfigWithOptions(url, password string, opts OpenOptions) (*pgxpool.Con
 	}
 	// Timestamps leave the API in UTC regardless of the server's zone.
 	cfg.ConnConfig.RuntimeParams["timezone"] = "UTC"
+	cfg.ConnConfig.Tracer = queryTimeoutTracer{timeouts: opts.Timeouts.normalized()}
 	if opts.MaxConns > 0 {
 		cfg.MaxConns = opts.MaxConns
 	}
@@ -271,8 +282,14 @@ func (s *Store) Close() { s.pool.Close() }
 
 func (s *Store) Ping(ctx context.Context) error {
 	defer measureQuery("ping")()
+	timeout := s.timeouts.Ping
+	if timeout <= 0 {
+		timeout = DefaultQueryTimeouts().Ping
+	}
 	return Retry(ctx, s.retryPolicy, func() error {
-		if err := s.pool.Ping(ctx); err != nil {
+		pingCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		if err := s.pool.Ping(pingCtx); err != nil {
 			return fmt.Errorf("ping: %w", err)
 		}
 		return nil

@@ -125,6 +125,10 @@ type Config struct {
 	ReporterRegistryID string
 	StartLedger        uint32
 	IngestWorkers      int
+	// IngestBatchSize is the maximum number of events requested per getEvents
+	// page. Lower values reduce memory and transaction time per page; higher
+	// values increase ingestion throughput.
+	IngestBatchSize int
 	// SecretsProvider selects where named credentials are read from: env, ssm
 	// or gcp.
 	SecretsProvider string
@@ -233,6 +237,16 @@ type Config struct {
 	// ReporterStaleThreshold is how old a reporter's latest report may be
 	// before ingestion logs a warning. Zero disables the check.
 	ReporterStaleThreshold time.Duration
+
+	// Database query timeouts, selected by query type. The read and write
+	// timeouts apply to all normal queries based on their SQL statement;
+	// migrations and connection pings have their own limits.
+	DBQueryTimeout     time.Duration
+	DBReadTimeout      time.Duration
+	DBWriteTimeout     time.Duration
+	DBMigrationTimeout time.Duration
+	DBPingTimeout      time.Duration
+
 	// PosterMaxBatch is how many asset snapshots one supply post may carry
 	// through the coverage ledger's post_supply_many (#275). 0 or 1 posts
 	// each asset in its own transaction, which is the default and the only
@@ -515,6 +529,15 @@ func Validate() (Config, Report) {
 		c.IngestWorkers = workers
 	}
 
+	batchValue := envOr("INGEST_BATCH_SIZE", "200")
+	i = rep.add("INGEST_BATCH_SIZE", "positive integer", batchValue, false, false)
+	batch, err := strconv.Atoi(batchValue)
+	if err != nil || batch < 1 {
+		rep.fail(i, errors.New("INGEST_BATCH_SIZE must be a positive integer"))
+	} else {
+		c.IngestBatchSize = batch
+	}
+
 	i = rep.add("INGEST_EVENT_TYPES", "comma-separated event types; empty for all", os.Getenv("INGEST_EVENT_TYPES"), false, false)
 	if c.EventFilter, err = LoadEventFilter(); err != nil {
 		rep.fail(i, err)
@@ -547,6 +570,7 @@ func Validate() (Config, Report) {
 
 	c.loadWebhooks(&rep)
 	c.loadDurations(&rep)
+	c.loadDBTimeouts(&rep)
 	c.loadRateLimits(&rep)
 	c.loadRequestLimits(&rep)
 	c.loadQueryCache(&rep)
@@ -669,17 +693,24 @@ func Validate() (Config, Report) {
 
 	corsValue := envOr("CORS_ORIGINS", "*")
 	i = rep.add("CORS_ORIGINS", "comma-separated origins or *", corsValue, false, false)
+	seenOrigins := make(map[string]bool)
 	for _, origin := range strings.Split(corsValue, ",") {
 		origin = strings.TrimSpace(origin)
 		if origin == "" {
 			continue
 		}
 		if origin != "*" {
-			if err := validateURL(origin); err != nil {
+			normalized, err := normalizeOrigin(origin)
+			if err != nil {
 				rep.fail(i, fmt.Errorf("CORS_ORIGINS entry %q is not \"*\" or an http(s) origin: %w", origin, err))
 				continue
 			}
+			origin = normalized
 		}
+		if seenOrigins[origin] {
+			continue
+		}
+		seenOrigins[origin] = true
 		c.CORSOrigins = append(c.CORSOrigins, origin)
 	}
 	if len(c.CORSOrigins) == 0 {
@@ -848,6 +879,49 @@ func (c *Config) loadDurations(rep *Report) {
 			*d.dst = v
 		}
 	}
+}
+
+// loadDBTimeouts reads the per-query-type database timeouts. DB_READ_TIMEOUT,
+// DB_WRITE_TIMEOUT and DB_MIGRATION_TIMEOUT are the documented names;
+// DB_QUERY_TIMEOUT_* aliases are accepted as well so deployments can use the
+// more explicit form.
+func (c *Config) loadDBTimeouts(rep *Report) {
+	load := func(names []string, def string) time.Duration {
+		name, value := names[0], os.Getenv(names[0])
+		if value == "" {
+			for _, alias := range names[1:] {
+				if v := os.Getenv(alias); v != "" {
+					name, value = alias, v
+					break
+				}
+			}
+		}
+		if value == "" {
+			value = def
+		}
+		i := rep.add(name, "positive duration", value, false, false)
+		v, err := time.ParseDuration(value)
+		if err != nil {
+			rep.fail(i, fmt.Errorf("%s %q is not a duration (e.g. 500ms, 10s, 30s)", name, value))
+			return 0
+		}
+		if v <= 0 {
+			rep.fail(i, fmt.Errorf("%s must be positive, got %s", name, v))
+			return 0
+		}
+		return v
+	}
+
+	base := load([]string{"DB_QUERY_TIMEOUT"}, "30s")
+	if base <= 0 {
+		base = 30 * time.Second
+	}
+	c.DBQueryTimeout = base
+	def := base.String()
+	c.DBReadTimeout = load([]string{"DB_READ_TIMEOUT", "DB_QUERY_TIMEOUT_READ"}, def)
+	c.DBWriteTimeout = load([]string{"DB_WRITE_TIMEOUT", "DB_QUERY_TIMEOUT_WRITE"}, def)
+	c.DBMigrationTimeout = load([]string{"DB_MIGRATION_TIMEOUT", "DB_QUERY_TIMEOUT_MIGRATION"}, "5m")
+	c.DBPingTimeout = load([]string{"DB_PING_TIMEOUT"}, "5s")
 }
 
 // loadRequestLimits reads the API request body size limit.
@@ -1084,6 +1158,33 @@ func (c Config) LogValue() slog.Value {
 		slog.Bool("database_read_replica_url_set", c.DatabaseReadReplicaURL != ""),
 		slog.Bool("database_read_replica_password_set", c.DatabaseReadReplicaPassword != ""),
 	)
+}
+
+// normalizeOrigin validates a CORS origin as an absolute http(s) origin with
+// no path, query, fragment or userinfo, and returns its canonical form. Browsers
+// send an Origin header without a trailing slash; accepting one here would
+// create a whitelist entry that never matches.
+func normalizeOrigin(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("not a valid origin: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", errors.New("must be an absolute http:// or https:// origin")
+	}
+	if u.Host == "" {
+		return "", errors.New("must include a host")
+	}
+	if u.User != nil {
+		return "", errors.New("must not include userinfo")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("must not include a query or fragment")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", errors.New("must not include a path")
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host), nil
 }
 
 // validateURL checks that raw is an absolute http(s) URL with a host.

@@ -1621,7 +1621,7 @@ func TestCORSExposesTotalCount(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("status %d", status)
 	}
-	if got := header.Get("Access-Control-Expose-Headers"); got != "X-Total-Count" {
+	if got := header.Get("Access-Control-Expose-Headers"); !strings.Contains(got, "X-Total-Count") {
 		t.Fatalf("Access-Control-Expose-Headers = %q, want X-Total-Count", got)
 	}
 }

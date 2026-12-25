@@ -37,7 +37,11 @@ func TestEventDLQLifecycle(t *testing.T) {
 	if entry.Attempts != 1 || entry.LastError != "decode event: bad value" || entry.Event.Ledger != 100 {
 		t.Fatalf("entry = %+v", entry)
 	}
-	due, err := s.DueEventDLQ(ctx, now.Add(time.Second), 10)
+	// A freshly dead-lettered row defaults next_retry_at to the wall-clock
+	// now() of its insert, so it is due immediately. Ask relative to the real
+	// clock rather than the fixed event time, which would otherwise drift out
+	// of the due window as real time passes this file's hardcoded date.
+	due, err := s.DueEventDLQ(ctx, time.Now().Add(time.Minute), 10)
 	if err != nil {
 		t.Fatal(err)
 	}

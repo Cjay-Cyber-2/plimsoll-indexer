@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"io"
 	"log/slog"
 	"math/big"
@@ -29,6 +30,110 @@ func serverForNetwork(f *fake) *httptest.Server {
 		Changelog: testChangelog,
 	}
 	return httptest.NewServer(s.Handler())
+}
+
+func TestAuditTrailEndpoint(t *testing.T) {
+	f := newFake()
+	f.auditTrail = []store.AuditEntry{
+		{ID: 2, OccurredAt: now, Actor: "admin", Action: "webhook.create", EntityType: "webhook", EntityID: "1", Details: []byte(`{"url":"https://example.example/hook"}`)},
+		{ID: 1, OccurredAt: now.Add(-time.Minute), Actor: "admin", Action: "webhook.delete", EntityType: "webhook", EntityID: "2", Details: []byte(`{}`)},
+	}
+	srv := httptest.NewServer((&Server{
+		Store:             f,
+		WebhookAdminToken: "admin-token",
+		CORS:              []string{"*"},
+		Log:               slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:               func() time.Time { return now },
+	}).Handler())
+	defer srv.Close()
+
+	unauthorized, err := http.Get(srv.URL + "/v1/admin/audit-trail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthorized.Body.Close()
+	if unauthorized.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthorized status = %d, want 401", unauthorized.StatusCode)
+	}
+
+	do := func(query string) []any {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, srv.URL+"/v1/admin/audit-trail"+query, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer admin-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("query %q status = %d, want 200", query, resp.StatusCode)
+		}
+		var body struct {
+			Entries []store.AuditEntry `json:"entries"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		out := make([]any, len(body.Entries))
+		for i, e := range body.Entries {
+			out[i] = e
+		}
+		return out
+	}
+
+	all := do("")
+	if len(all) != 2 {
+		t.Fatalf("all entries = %+v, want 2", all)
+	}
+	created := do("?action=webhook.create")
+	if len(created) != 1 {
+		t.Fatalf("filtered entries = %+v, want 1", created)
+	}
+	older := do("?after=2")
+	if len(older) != 1 || older[0].(store.AuditEntry).ID != 1 {
+		t.Fatalf("entries after id 2 = %+v, want id 1", older)
+	}
+}
+
+func TestGovernanceVotesEndpoint(t *testing.T) {
+	hash := strings.Repeat("cd", 32)
+	f := newFake()
+	f.progress[store.ContractIngestCursorName(ledgerID)] = store.Progress{ScannedLedger: 100}
+	f.timeLocked = []store.TimeLockedAction{
+		{Contract: ledgerID, Action: store.ActionUpgrade, WasmHash: hash, Status: store.ActionPending,
+			ProposedEventID: "e1", ProposedLedger: 10, ProposedAt: now, ProposedTxHash: "tx1", ExecutableAtLedger: 90},
+		{Contract: registryID, Action: store.ActionUpgrade, WasmHash: hash, Status: store.ActionPending,
+			ProposedEventID: "e2", ProposedLedger: 20, ProposedAt: now, ProposedTxHash: "tx2", ExecutableAtLedger: 140},
+		{Contract: ledgerID, Action: store.ActionUpgrade, WasmHash: hash, Status: store.ActionCancelled,
+			ProposedEventID: "e0", ProposedLedger: 5, ProposedAt: now, ProposedTxHash: "tx0", ExecutableAtLedger: 50},
+	}
+	srv := serverForNetwork(f)
+	defer srv.Close()
+
+	body := get(t, srv, "/v1/governance/votes", http.StatusOK)
+	if body["latest_ledger"].(float64) != 100 {
+		t.Fatalf("body = %+v", body)
+	}
+	votes := body["votes"].([]any)
+	if len(votes) != 2 {
+		t.Fatalf("votes = %+v", votes)
+	}
+	ready := votes[0].(map[string]any)
+	if ready["id"] != "e1" || ready["contract_name"] != "coverage_ledger" || ready["ready"] != true ||
+		ready["ledgers_remaining"].(float64) != 0 || ready["wasm_hash"] != hash {
+		t.Errorf("ready vote = %+v", ready)
+	}
+	waiting := votes[1].(map[string]any)
+	if waiting["contract_name"] != "reporter_registry" || waiting["ready"] != false ||
+		waiting["ledgers_remaining"].(float64) != 40 {
+		t.Errorf("waiting vote = %+v", waiting)
+	}
+	if got := get(t, srv, "/v1/governance/votes?limit=0", http.StatusBadRequest); got["code"] != "invalid_limit" {
+		t.Errorf("bad limit = %+v", got)
+	}
 }
 
 func TestTimeLockedActionsEndpoint(t *testing.T) {

@@ -48,11 +48,16 @@ documented below and prints a table of variable, expected type, current value
 | `HORIZON_URL` | preset | |
 | `STELLAR_NETWORK_PASSPHRASE` | preset | Must match the network, or signed posts are rejected. |
 | `HORIZON_CHECK_URL` | empty | Second, independently operated Horizon. Empty disables the cross-check. |
+| `BOND_CONTRACT_ID` | empty | Contract that emits coverage bond events. Set it to index bond deposits and forfeitures; look for `coverage bond indexing enabled` at startup. |
 | `START_LEDGER` | `0` | First ledger to ingest. `0` or a ledger in the future means "latest"; older than RPC retention is clamped. |
 | `SUPPLY_POSTER_SECRET` | empty | Empty runs read-only. Never log or share it. Ignored when `SUPPLY_POSTER_SECRET_NAME` is set. |
 | `SECRETS_PROVIDER` | `env` | `env`, `ssm` (AWS Systems Manager Parameter Store) or `gcp` (GCP Secret Manager). |
 | `SUPPLY_POSTER_SECRET_NAME` | empty | SSM parameter or GCP secret holding the poster secret. Empty keeps `SUPPLY_POSTER_SECRET`. |
 | `DATABASE_PASSWORD_SECRET_NAME` | empty | SSM parameter or GCP secret holding the database password. Empty keeps the password in `DATABASE_URL`. |
+| `DATABASE_POOL_MAX_CONNS` | `0` | Maximum Postgres connections in the pool. `0` keeps the pgx default (max(4, NumCPU)). |
+| `DATABASE_POOL_MAX_CONN_IDLE_TIME` | `30m` | How long a pooled connection may sit idle before it is closed. `0` keeps the pgx default (30m). |
+| `DATABASE_AUTO_MIGRATE` | `true` | Apply pending schema migrations on startup. Set `false` when migrations run as a separate step. |
+| `API_KEY_AUTH_ENABLED` | `false` | Require `X-Api-Key` on premium endpoints (stats, batch, export, analytics, vault, audit and `/v1/events`). Create keys with `plimsoll-indexer keygen`. |
 | `REPORTER_STALE_THRESHOLD` | `720h` | Warn once per ingest cycle when an active reporter's newest report `as_of` is older than this duration. `0` disables the check. |
 | `SUPPLY_POSTER_SECRET` | empty | Empty runs read-only. Never log or share it. |
 | `WEBHOOK_ADMIN_TOKEN` | empty | Enables authenticated webhook management when set with `WEBHOOK_ENCRYPTION_KEY`. |
@@ -70,7 +75,7 @@ documented below and prints a table of variable, expected type, current value
 | `WEBHOOK_ENCRYPTION_KEY` | empty | Base64-encoded 32-byte key (`openssl rand -base64 32`) for TOML subscription secrets; keep stable to preserve webhook delivery. |
 | `WEBHOOK_SIGNING_SECRET` | empty | HMAC-SHA256 key for coverage alert deliveries; needs `WEBHOOK_ADMIN_TOKEN`. |
 | `PORT` | `8080` | |
-| `CORS_ORIGINS` | `*` | Comma separated. |
+| `CORS_ORIGINS` | `*` | Comma-separated allowed browser origins (`scheme://host[:port]`), or `*` for any origin. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. Logs are JSON on stdout. |
 | `GO_ENV` | empty | `production` disables the local `.env.local` overlay. Set it on every deployed instance. |
 | `LOG_LEVEL_API` | `LOG_LEVEL` | Log level override for the HTTP API server. Reloaded on `SIGHUP`. |
@@ -80,6 +85,12 @@ documented below and prints a table of variable, expected type, current value
 | `REPORTER_INTERVAL` | `5s` | How often registry reporter events are polled on their own cursor, so a registration reaches `/v1/reporters` within about one ledger. |
 | `INGEST_EVENT_TYPES` | empty (all) | Comma-separated event types to index. The rest stay in `raw_events` only; see "Indexing only some event types" in the README. |
 | `HTTP_KEEPALIVE_TIMEOUT` | `90s` | How long an idle HTTP/2 connection to Horizon or Soroban RPC is kept open for reuse. |
+| `INGEST_BATCH_SIZE` | `200` | Maximum events requested per `getEvents` page. Raise for throughput or lower for smaller transactions. |
+| `DB_QUERY_TIMEOUT` | `30s` | Default Postgres query timeout when the read and write timeouts are unset. |
+| `DB_READ_TIMEOUT` | `DB_QUERY_TIMEOUT` | Timeout for read queries (`SELECT`, `SHOW`, `EXPLAIN`). |
+| `DB_WRITE_TIMEOUT` | `DB_QUERY_TIMEOUT` | Timeout for write statements (`INSERT`, `UPDATE`, `DELETE`, `REFRESH` and DDL). |
+| `DB_MIGRATION_TIMEOUT` | `5m` | Timeout for schema migrations at startup. |
+| `DB_PING_TIMEOUT` | `5s` | Timeout for database connection pings. |
 
 Intervals use Go duration syntax (`10s`, `15m`, `6h`).
 
@@ -231,6 +242,20 @@ posting enabled` with the poster address. An invalid seed stops startup with
 **Rotate the poster key.** Register the new account as `SupplyPoster`, set the
 new secret, [drain and restart](runbook-poster-drain.md), confirm a post
 succeeds, then revoke the old reporter.
+
+**Rebuild a materialized view.** Ingestion refreshes `latest_coverage` after
+every batch. If rows were changed outside ingestion (a manual fix, a restore),
+rebuild it without waiting for the next batch:
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $WEBHOOK_ADMIN_TOKEN" \
+  "$API/v1/admin/materialized-views/latest_coverage/refresh?concurrently=true"
+```
+
+`concurrently=true` keeps the view readable during the rebuild. `GET
+/v1/admin/materialized-views` lists the views and the last manual rebuild of
+each; every rebuild is recorded in `materialized_view_refreshes`. A second
+request for the same view while one runs answers `409`.
 
 **Ingestion stalled** (`last_event_age_seconds` high):
 

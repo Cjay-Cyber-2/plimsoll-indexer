@@ -26,6 +26,7 @@ var eventNeeds = map[string][]string{
 	EventReporterSet:             {EventReporterRevoked},
 	EventReporterRevoked:         {EventReporterSet},
 	EventReporterMetadataUpdated: {EventReporterSet},
+	EventReporterSuspended:       {EventReporterSet},
 	EventStakeChanged:            nil,
 	EventThresholdsUpdated:       nil,
 	EventUpgradeProposed:         nil,

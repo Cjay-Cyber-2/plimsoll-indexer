@@ -1580,6 +1580,30 @@ schemas:
       - min_bps
       - min_tier
       - created_at
+  DatabaseHealth:
+    type: object
+    properties:
+      ok:
+        type: boolean
+        example: true
+      latencyMs:
+        type: number
+        description: |
+          Milliseconds the query took, waiting for a pooled connection included.
+        example: 0.412
+      openConnections:
+        type: integer
+        description: Connections in the pool, in use or not.
+        example: 4
+      idleConnections:
+        type: integer
+        description: Connections no query is using.
+        example: 3
+    required:
+      - ok
+      - latencyMs
+      - openConnections
+      - idleConnections
   ErrorResponse:
     type: object
     description: |

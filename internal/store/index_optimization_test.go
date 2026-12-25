@@ -47,7 +47,13 @@ func TestIndexOptimizationMigration(t *testing.T) {
 		SELECT sac, tier, amount::text, as_of, reporter, doc_uri
 		FROM reserve_reports WHERE reporter = $1
 		ORDER BY as_of DESC`, "GISS")
-	if !strings.Contains(plan, "reserve_reports_reporter_asof") {
+	// reserve_reports is partitioned (0017), so the planner scans each
+	// partition's own copy of the index, auto-named
+	// reserve_reports_<month>_reporter_as_of_event_id_idx. Match that column
+	// signature or the parent index name, but not the plain reserve_reports_reporter
+	// index whose use would reintroduce the sort this index removes (#317).
+	if !strings.Contains(plan, "reserve_reports_reporter_asof") &&
+		!strings.Contains(plan, "reporter_as_of_event_id") {
 		t.Fatalf("reporter query does not use reserve_reports_reporter_asof:\n%s", plan)
 	}
 
@@ -55,7 +61,10 @@ func TestIndexOptimizationMigration(t *testing.T) {
 		SELECT event_id, doc_uri, doc_hash FROM reserve_reports
 		WHERE doc_check IS NULL AND doc_uri != ''
 		ORDER BY posted_ledger DESC LIMIT 10`)
-	if !strings.Contains(plan, "reserve_reports_doc_check_pending") {
+	// Same partitioning note: the per-partition copy is auto-named
+	// reserve_reports_<month>_posted_ledger_event_id_idx.
+	if !strings.Contains(plan, "reserve_reports_doc_check_pending") &&
+		!strings.Contains(plan, "posted_ledger_event_id") {
 		t.Fatalf("pending doc check query does not use reserve_reports_doc_check_pending:\n%s", plan)
 	}
 }

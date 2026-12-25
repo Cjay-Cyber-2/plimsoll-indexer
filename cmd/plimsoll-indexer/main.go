@@ -44,14 +44,23 @@ import (
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/worker"
 )
 
+// batchCommands are the subcommands that do a piece of work and end. Their
+// metrics are pushed, since no scrape would catch them (see runBatch).
+var batchCommands = map[string]func(args []string) int{
+	"verify":              runVerifyCommand,
+	"replay":              func(args []string) int { return runReplayCommand(args, os.Stdout, os.Stderr) },
+	"migrate":             func(args []string) int { return runMigrateCommand(args, os.Stdout, os.Stderr) },
+	"reindex":             runReindexCommand,
+	"backfill":            runBackfillCommand,
+	"backfill-event-type": runBackfillEventTypeCommand,
+	"backup":              func(args []string) int { return runBackupCommand(args, os.Stdout, os.Stderr) },
+	"restore":             func(args []string) int { return runRestoreCommand(args, os.Stdout, os.Stderr) },
+}
+
 func main() {
 	if len(os.Args) > 1 {
 		args := os.Args[2:]
 		switch os.Args[1] {
-		case "verify":
-			os.Exit(runVerifyCommand(args))
-		case "replay":
-			os.Exit(runReplayCommand(args, os.Stdout, os.Stderr))
 		case "healthcheck":
 			os.Exit(runHealthcheck())
 		case "keygen":
@@ -94,6 +103,9 @@ func main() {
 		}
 	}
 }
+
+// backupCheckInterval is how often the age of the newest backup is checked.
+const backupCheckInterval = 15 * time.Minute
 
 func runMultiNetwork(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) error {
 	log := loggers.base
@@ -427,6 +439,28 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 			Now:    time.Now,
 		}
 		jobs.startEvery(ctx, "webhooks", cfg.WebhookInterval, notifierLog, notifier.Run)
+	}
+
+	// Keeps a partition of reserve_reports ready for the months to come. One
+	// is needed once a month; checking hourly retries a failure soon.
+	partitionsLog := loggers.worker.With("job", "partitions")
+	partitions := &worker.Partitions{Store: db, Log: partitionsLog, Now: time.Now}
+	jobs.startEvery(ctx, "partitions", time.Hour, partitionsLog, partitions.Run)
+
+	backupLog := loggers.worker.With("job", "backup")
+	if cfg.Backup.Enabled() {
+		bucket, err := newBackupBucket(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		backups := newBackupJob(cfg, db, bucket, backupLog)
+		backups.LastSuccess = gauges.NewGauge("plimsoll_backup_last_success_timestamp_seconds",
+			"Unix time of the newest database backup in the bucket.")
+		backupLog.Info("backups enabled", "bucket", cfg.Backup.Bucket, "interval", cfg.Backup.Interval, "keep", cfg.Backup.Keep)
+		// Looks whether one is due; a failed backup is retried on the next tick.
+		jobs.startEvery(ctx, "backup", min(backupCheckInterval, cfg.Backup.Interval), backupLog, backups.Run)
+	} else {
+		backupLog.Info("backups disabled (BACKUP_S3_BUCKET not set)")
 	}
 
 	retentionLog := loggers.worker.With("job", "retention")

@@ -2827,6 +2827,30 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /v1/health/db:
+    get:
+      deprecated: true
+      summary: Database health, latency and connection pool
+      description: >
+        Runs a trivial query, bounded to two seconds, and reports how long it took
+        with the state of the connection pool. It is separate from /healthz, which
+        neither runs nor waits for it.
+      operationId: getDatabaseHealth
+      responses:
+        '200':
+          description: The database answered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatabaseHealth'
+        '503':
+          description: >
+            The query failed or timed out. The code is db_unavailable and details
+            holds the same fields as the 200 response, with ok false.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /v2/network:
     get:
       summary: Discover network parameters and contract IDs
@@ -5399,6 +5423,29 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '501':
           description: The configured store does not index reporter cadence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v2/health/db:
+    get:
+      summary: Database health, latency and connection pool
+      description: >
+        Runs a trivial query, bounded to two seconds, and reports how long it took
+        with the state of the connection pool. It is separate from /healthz, which
+        neither runs nor waits for it.
+      operationId: getDatabaseHealth
+      responses:
+        '200':
+          description: The database answered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatabaseHealth'
+        '503':
+          description: >
+            The query failed or timed out. The code is db_unavailable and details
+            holds the same fields as the 200 response, with ok false.
           content:
             application/json:
               schema:

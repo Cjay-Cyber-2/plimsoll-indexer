@@ -292,6 +292,57 @@ func TestRunSkipsStaleReporterCheckWhenDisabled(t *testing.T) {
 	}
 }
 
+type blockedWriteCapacityStore struct {
+	*fakeStore
+	waiting chan struct{}
+	release chan struct{}
+}
+
+func (s *blockedWriteCapacityStore) WaitForWriteCapacity(ctx context.Context) error {
+	close(s.waiting)
+	select {
+	case <-s.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestRunWaitsForWriteCapacityBeforeFetchingEvents(t *testing.T) {
+	rpc := &fakeRPC{latest: 100}
+	db := &blockedWriteCapacityStore{
+		fakeStore: &fakeStore{progress: store.Progress{Cursor: "0023421401557905408-0000000000"}},
+		waiting:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	in := newIngester(rpc, db.fakeStore)
+	in.Store = db
+
+	done := make(chan error, 1)
+	go func() { done <- in.Run(context.Background()) }()
+	select {
+	case <-db.waiting:
+	case <-time.After(time.Second):
+		t.Fatal("ingestion did not check database write capacity")
+	}
+	if len(rpc.asked) != 0 {
+		t.Fatalf("requested events while write capacity was blocked: %v", rpc.asked)
+	}
+
+	close(db.release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not resume after write capacity returned")
+	}
+	if len(rpc.asked) != 1 {
+		t.Fatalf("requested %d event pages after capacity returned, want 1", len(rpc.asked))
+	}
+}
+
 // The exact refusal testnet RPC returns for a cursor that has aged out.
 var errRetention = errors.New("[-32600] startLedger must be within the ledger range: 5347200 - 5468159")
 
@@ -679,5 +730,61 @@ func TestDecodePageFilterKeepsRawEvents(t *testing.T) {
 	}
 	if len(raw) != 1 || len(decoded) != 0 {
 		t.Fatalf("raw = %d, decoded = %d; want 1 and 0", len(raw), len(decoded))
+	}
+}
+
+func TestIngesterResumesFromLastCommittedLedgerAfterCrash(t *testing.T) {
+	rpc := &fakeRPC{latest: 5468159, oldest: 5347200}
+	db := &fakeStore{progress: store.Progress{ScannedLedger: 5400000, Cursor: ""}}
+	in := newIngester(rpc, db)
+	if err := in.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(db.applied) != 1 {
+		t.Fatalf("applied %d pages, want 1", len(db.applied))
+	}
+	// startLedgerFrom probes latest first, then asks for the committed ledger.
+	if len(rpc.askedSL) < 2 || rpc.askedSL[len(rpc.askedSL)-1] != 5400000 {
+		t.Fatalf("start ledgers = %v, want last = 5400000 (last committed ledger)", rpc.askedSL)
+	}
+}
+
+func TestIngesterRecoversFromUnreadableCursor(t *testing.T) {
+	rpc := &fakeRPC{latest: 5468159, oldest: 5347200, pages: map[string]protocol.GetEventsResponse{}}
+	db := &fakeStore{progress: store.Progress{ScannedLedger: 5400121, Cursor: "not-a-cursor"}}
+	in := newIngester(rpc, db)
+	if err := in.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(db.applied) != 1 {
+		t.Fatalf("applied %d pages, want 1", len(db.applied))
+	}
+	if len(rpc.askedSL) < 2 || rpc.askedSL[len(rpc.askedSL)-1] != 5400121 {
+		t.Fatalf("start ledgers = %v, want last = 5400121 (last committed ledger)", rpc.askedSL)
+	}
+}
+
+func TestFailoverSkipsEndpointDuringCooldown(t *testing.T) {
+	rpc0 := &fakeRPC{latest: 5468159, oldest: 5347200, errs: map[string]error{"latest": errors.New("down")}}
+	rpc1 := &fakeRPC{latest: 5468159, oldest: 5347200}
+	in := &Ingester{
+		RPCs:             []EventSource{rpc0, rpc1},
+		RPCURLs:          []string{"http://rpc0", "http://rpc1"},
+		Log:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+		FailoverCooldown: time.Hour,
+	}
+	if _, err := in.getLatestLedger(context.Background()); err != nil {
+		t.Fatalf("first call: %v", err)
+	}
+	before := len(rpc0.asked) + len(rpc0.askedSL)
+	if _, err := in.getLatestLedger(context.Background()); err != nil {
+		t.Fatalf("second call: %v", err)
+	}
+	after := len(rpc0.asked) + len(rpc0.askedSL)
+	if after != before {
+		t.Fatalf("failed endpoint was retried during cooldown: calls %d -> %d", before, after)
+	}
+	if in.currentRPC != 1 {
+		t.Fatalf("currentRPC = %d, want 1", in.currentRPC)
 	}
 }

@@ -133,7 +133,7 @@ func TestBackupAndRestoreCommands(t *testing.T) {
 	if code := run(runRestoreCommand); code != 1 || !strings.Contains(stderr.String(), "no backups") {
 		t.Fatalf("restore from an empty bucket: exit %d, %s", code, stderr.String())
 	}
-	if code := runMigrateCommand(nil); code != 0 {
+	if code := runMigrateCommand(nil, &stdout, &stderr); code != 0 {
 		t.Fatalf("migrate: exit %d", code)
 	}
 	source, err := pgx.Connect(ctx, url("source"))

@@ -111,7 +111,7 @@ func (s *Store) WriteBackup(ctx context.Context, w io.Writer, info BackupInfo) (
 		return BackupSummary{}, err
 	}
 	manifest := backupManifest{Format: backupFormat, BackupInfo: info}
-	if manifest.Migrations, err = appliedMigrations(ctx, tx); err != nil {
+	if manifest.Migrations, err = appliedMigrationNames(ctx, tx); err != nil {
 		return BackupSummary{}, err
 	}
 	if manifest.Tables, err = backupTables(ctx, tx); err != nil {
@@ -253,9 +253,9 @@ func lockBackup(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
-// appliedMigrations lists the database's migrations by name. A row written by
+// appliedMigrationNames lists the database's migrations by name. A row written by
 // an old version can name several, joined by commas (see migrate).
-func appliedMigrations(ctx context.Context, tx pgx.Tx) ([]string, error) {
+func appliedMigrationNames(ctx context.Context, tx pgx.Tx) ([]string, error) {
 	rows, err := tx.Query(ctx, `SELECT name FROM schema_migrations`)
 	if err != nil {
 		return nil, fmt.Errorf("read schema_migrations: %w", err)
@@ -330,7 +330,7 @@ func backupTables(ctx context.Context, tx pgx.Tx) ([]backupTable, error) {
 
 // checkBackupSchema refuses a backup whose schema is not exactly this one.
 func checkBackupSchema(ctx context.Context, tx pgx.Tx, m backupManifest) error {
-	migrations, err := appliedMigrations(ctx, tx)
+	migrations, err := appliedMigrationNames(ctx, tx)
 	if err != nil {
 		return err
 	}

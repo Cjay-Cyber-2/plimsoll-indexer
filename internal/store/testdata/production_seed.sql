@@ -59,6 +59,8 @@ INSERT INTO issuer_toml_snapshots (issuer, home_domain, sha256_hash, checked_at)
     ('GISSUER', 'issuer.example', 'toml-1', '2026-10-01T00:00:00Z'), ('GISSUER', 'issuer.example', 'toml-2', '2026-10-02T00:00:00Z');
 INSERT INTO attestation_documents (sac, url, hash, first_seen_at, last_seen_at) VALUES ('CSAC1', 'https://issuer.example/reserves.pdf', 'att-1', '2026-10-01T00:00:00Z', '2026-10-02T00:00:00Z');
 
+INSERT INTO processed_events (event_id, event_type, ledger) VALUES
+    ('seed-event-1', 'asset_listed', 100);
 INSERT INTO api_keys (key_hash) VALUES ('key-hash');
 INSERT INTO webhooks (url, secret_hash, secret_ciphertext, owner_key_hash) VALUES ('https://receiver.example/a', 'secret-hash', '\x00', 'key-hash');
 INSERT INTO webhook_deliveries (webhook_id, event, delivery_latency_ms, attempted_at) SELECT id, 'issuer_toml_changed', 12, '2026-10-02T00:00:00Z' FROM webhooks;
@@ -67,5 +69,11 @@ INSERT INTO coverage_webhooks (url, sac, min_bps, min_tier) VALUES ('https://rec
 INSERT INTO coverage_webhook_deliveries (webhook_id, payload) SELECT id, '{}' FROM coverage_webhooks;
 INSERT INTO materialized_view_refreshes (view_name, is_concurrent, triggered_by, started_at, duration_ms)
     VALUES ('latest_coverage', true, 'api', '2026-10-02T05:00:00Z', 42);
+INSERT INTO webhook_delivery_queue (url, payload, next_retry_at) VALUES ('https://receiver.example/a', '{}', '2026-10-02T06:00:00Z');
+INSERT INTO audit_trail (actor, action, entity_type, entity_id, details)
+    VALUES ('admin', 'webhook.create', 'webhook', '1', '{"url":"https://receiver.example/a"}');
+
+INSERT INTO surplus_distributions (sac, event_id, group_id, coverage_bps, floor_bps, surplus_bps, surplus_amount, supply_amount, reserve_amount, tier, as_of, ledger, closed_at) VALUES
+    ('CSAC1', 'surplus-event-1', 'group-1', 9800, 9100, 700, '700', '10000', '9800', 2, '2026-10-02T04:00:00Z', 121, '2026-10-02T04:00:05Z');
 
 REFRESH MATERIALIZED VIEW latest_coverage;

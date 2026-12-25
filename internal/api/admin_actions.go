@@ -2,6 +2,8 @@ package api
 
 import (
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/stellar/go-stellar-sdk/strkey"
@@ -10,6 +12,46 @@ import (
 )
 
 const codeInvalidContract = "invalid_contract"
+
+// auditTrail lists the audit trail of data mutations newest first.
+func (s *Server) auditTrail(w http.ResponseWriter, r *http.Request) {
+	if s.WebhookAdminToken == "" {
+		writeError(w, http.StatusServiceUnavailable, codeWebhooksNotConfigured, "audit trail is not configured")
+		return
+	}
+	if !s.authorizeWebhookAdmin(w, r) {
+		return
+	}
+	limit, ok := parseLimit(w, r)
+	if !ok {
+		return
+	}
+	filter := store.AuditFilter{
+		Actor:      strings.TrimSpace(r.URL.Query().Get("actor")),
+		Action:     strings.TrimSpace(r.URL.Query().Get("action")),
+		EntityType: strings.TrimSpace(r.URL.Query().Get("entity_type")),
+		EntityID:   strings.TrimSpace(r.URL.Query().Get("entity_id")),
+		Limit:      limit,
+	}
+	if after := strings.TrimSpace(r.URL.Query().Get("after")); after != "" {
+		id, err := strconv.ParseInt(after, 10, 64)
+		if err != nil || id < 0 {
+			writeErrorDetails(w, http.StatusBadRequest, codeInvalidCursor,
+				"after must be a non-negative integer", map[string]any{"parameter": "after", "value": after})
+			return
+		}
+		filter.AfterID = id
+	}
+	entries, err := s.Store.ListAuditTrail(r.Context(), filter)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if entries == nil {
+		entries = []store.AuditEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
 
 type timeLockedActionJSON struct {
 	Contract     string  `json:"contract"`

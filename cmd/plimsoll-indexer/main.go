@@ -213,6 +213,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		ConnectAttempts: cfg.DatabaseConnectRetries,
 		RetryBaseDelay:  cfg.DatabaseRetryBaseDelay,
 		RetryMaxDelay:   cfg.DatabaseRetryMaxDelay,
+		Timeouts:        storeTimeouts(cfg),
 	})
 	if err != nil {
 		return err
@@ -339,6 +340,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		ReporterStaleThreshold: cfg.ReporterStaleThreshold,
 		FailoverCooldown:       cfg.RPCFailoverCooldown,
 		Events:                 cfg.EventFilter,
+		BatchSize:              cfg.IngestBatchSize,
 		Log:                    ingestLog,
 	}
 	if observations != nil {
@@ -365,6 +367,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		StartLedger:      cfg.StartLedger,
 		FailoverCooldown: cfg.RPCFailoverCooldown,
 		Events:           cfg.EventFilter,
+		BatchSize:        cfg.IngestBatchSize,
 		Log:              reportersLog,
 	}
 	if err := reporterIngester.RunReporters(ctx); err != nil {
@@ -677,6 +680,16 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		return err
 	}
 	return nil
+}
+
+func storeTimeouts(cfg config.Config) store.QueryTimeouts {
+	return store.QueryTimeouts{
+		Default:   cfg.DBQueryTimeout,
+		Read:      cfg.DBReadTimeout,
+		Write:     cfg.DBWriteTimeout,
+		Migration: cfg.DBMigrationTimeout,
+		Ping:      cfg.DBPingTimeout,
+	}
 }
 
 func shutdownRemaining(deadlineUnixNano int64, fallback time.Duration) time.Duration {

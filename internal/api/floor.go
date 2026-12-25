@@ -50,7 +50,7 @@ func (s *Server) floor(w http.ResponseWriter, r *http.Request) {
 	}
 	groups, err := reader.AssetCoverageFloor(r.Context(), sac)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	// `groups` is always an array in the response, never null, whatever the
@@ -67,12 +67,12 @@ func (s *Server) floor(w http.ResponseWriter, r *http.Request) {
 
 	sp, err := s.Store.LatestSupply(r.Context(), sac)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	reports, err := s.Store.LatestReports(r.Context(), sac)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	if res := coverage.Compute(sp, reports, coverage.TierTranscribed); res != nil {

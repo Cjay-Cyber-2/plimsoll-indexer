@@ -160,10 +160,14 @@ type fakeRPC struct {
 	asked   []string
 	oldest  uint32
 	askedSL []uint32
+	limits  []uint
 }
 
 func (f *fakeRPC) GetEvents(_ context.Context, req protocol.GetEventsRequest) (protocol.GetEventsResponse, error) {
 	key := ""
+	if req.Pagination != nil {
+		f.limits = append(f.limits, req.Pagination.Limit)
+	}
 	if req.Pagination != nil && req.Pagination.Cursor != nil {
 		key = req.Pagination.Cursor.String()
 	}

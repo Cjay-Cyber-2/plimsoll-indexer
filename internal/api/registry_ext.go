@@ -48,7 +48,7 @@ func (s *Server) bannedReporters(w http.ResponseWriter, r *http.Request) {
 	}
 	list, total, err := reader.BannedReporters(r.Context(), page.Limit, page.Offset)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	if list == nil {
@@ -92,7 +92,7 @@ func (s *Server) reporterDelegation(w http.ResponseWriter, r *http.Request) {
 	}
 	d, err := reader.ReporterDelegation(r.Context(), address, limit)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	out := delegationJSON{

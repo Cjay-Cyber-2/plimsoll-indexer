@@ -44,7 +44,7 @@ func (s *Server) auditTrail(w http.ResponseWriter, r *http.Request) {
 	}
 	entries, err := s.Store.ListAuditTrail(r.Context(), filter)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	if entries == nil {
@@ -168,12 +168,12 @@ func (s *Server) timeLockedActions(w http.ResponseWriter, r *http.Request) {
 	}
 	actions, err := s.Store.TimeLockedActions(r.Context(), filter, contract, limit)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	latest, err := s.scannedLedger(r)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	out := timeLockedActionsJSON{Status: status, LatestLedger: latest, Actions: make([]timeLockedActionJSON, 0, len(actions))}
@@ -217,12 +217,12 @@ func (s *Server) governanceVotes(w http.ResponseWriter, r *http.Request) {
 	}
 	actions, err := s.Store.TimeLockedActions(r.Context(), store.ActionPending, "", limit)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	latest, err := s.scannedLedger(r)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	out := governanceVotesJSON{
@@ -282,7 +282,7 @@ func (s *Server) contractVersions(w http.ResponseWriter, r *http.Request) {
 	}
 	epochs, err := s.Store.ContractCodeEpochs(r.Context(), contract)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	out := contractVersionsJSON{

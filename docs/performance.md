@@ -51,6 +51,9 @@ A page that carries no events skips the rebuild.
   change nothing. Replicas sharing a database coordinate each cursor with a
   Postgres advisory lock, allowing separate contract streams to progress on
   different replicas without double-processing one cursor.
+- **`INGEST_BATCH_SIZE` (200)** is the maximum number of events requested per
+  `getEvents` page. Raising it cuts RPC round trips but makes each ingest
+  transaction and view rebuild larger; lowering it smooths write latency.
 - **`REPORTER_INTERVAL` (5s)** polls the registry separately. Raise it if RPC
   rate limits are the bottleneck and reporter changes can wait.
 - **`STELLAR_RPC_URL`** should be a dedicated endpoint near the indexer. Add
@@ -70,6 +73,11 @@ A page that carries no events skips the rebuild.
 - **Keep it close.** Every event takes several round trips inside one
   transaction, so network latency is multiplied by hundreds on a full page. Run
   Postgres in the same region, on the private network.
+- **Timeout per query type.** `DB_READ_TIMEOUT` and `DB_WRITE_TIMEOUT` bound
+  normal queries (both default to `DB_QUERY_TIMEOUT`, 30s).
+  `DB_MIGRATION_TIMEOUT` (5m) and `DB_PING_TIMEOUT` (5s) cover migrations and
+  connection checks. If a busy page times out on writes, raise
+  `DB_WRITE_TIMEOUT` rather than the read timeout.
 - **Connections.** The pool holds the larger of 4 and the number of CPUs. API
   requests and jobs share it. If requests queue while Postgres is idle, raise it
   in the URL: `DATABASE_URL=postgres://…/plimsoll?pool_max_conns=20`. The total

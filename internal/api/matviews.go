@@ -55,7 +55,7 @@ func (s *Server) listMaterializedViews(w http.ResponseWriter, r *http.Request) {
 	}
 	views, err := admin.MaterializedViews(r.Context())
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	if views == nil {
@@ -95,7 +95,7 @@ func (s *Server) refreshMaterializedView(w http.ResponseWriter, r *http.Request)
 			"this view has no unique index or is not populated; refresh it without concurrently=true")
 		return
 	case err != nil:
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	if s.Log != nil {

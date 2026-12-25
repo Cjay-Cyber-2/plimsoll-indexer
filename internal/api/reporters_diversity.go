@@ -41,7 +41,7 @@ func (s *Server) reporterDiversity(w http.ResponseWriter, r *http.Request) {
 	}
 	d, err := s.Store.AssetDiversity(r.Context(), sac)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	if d == nil {

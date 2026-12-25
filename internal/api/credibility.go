@@ -41,7 +41,7 @@ func (s *Server) credibilityWeights(w http.ResponseWriter, r *http.Request) {
 	}
 	stakes, err := s.Store.AssetReporterStakes(r.Context(), sac, minTier)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	total, weights := coverage.CredibilityWeights(stakes)
@@ -89,7 +89,7 @@ func (s *Server) latestReporterReport(w http.ResponseWriter, r *http.Request) {
 	}
 	reports, err := s.Store.ReporterReports(r.Context(), address)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	if len(reports) == 0 {
@@ -109,7 +109,7 @@ func (s *Server) assetReportCount(w http.ResponseWriter, r *http.Request) {
 	}
 	count, err := s.Store.ReportHistoryCount(r.Context(), sac)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int64{"count": count})
@@ -129,7 +129,7 @@ func (s *Server) assetSupplyHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	history, err := s.Store.SupplyHistory(r.Context(), sac, limit)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, history)

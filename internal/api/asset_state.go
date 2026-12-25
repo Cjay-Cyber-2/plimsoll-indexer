@@ -107,7 +107,7 @@ func (s *Server) assetSuccession(w http.ResponseWriter, r *http.Request) {
 	}
 	got, err := reader.Succession(r.Context(), sac, maxHops)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, successionBody(sac, got))
@@ -206,7 +206,7 @@ func (s *Server) frozenAssets(w http.ResponseWriter, r *http.Request) {
 	}
 	list, total, err := reader.FrozenAssets(r.Context(), limit, offset)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	out := make([]frozenAssetJSON, 0, len(list))
@@ -241,7 +241,7 @@ func (s *Server) assetTags(w http.ResponseWriter, r *http.Request) {
 	}
 	tags, err := reader.AssetTags(r.Context(), sac)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	if tags == nil {
@@ -264,7 +264,7 @@ func (s *Server) listTags(w http.ResponseWriter, r *http.Request) {
 	}
 	counts, err := reader.TagCounts(r.Context())
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	out := make([]tagCountJSON, 0, len(counts))
@@ -308,7 +308,7 @@ func (s *Server) tagAssets(w http.ResponseWriter, r *http.Request) {
 	}
 	list, total, err := reader.AssetsByTag(r.Context(), tag, limit, offset)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	out := make([]taggedAssetJSON, 0, len(list))

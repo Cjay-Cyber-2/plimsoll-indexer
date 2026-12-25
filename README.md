@@ -30,6 +30,8 @@ One Go binary with five jobs and an HTTP API:
 | **State reconciler** | Reads each listed asset's `get_supply` and `get_report` back from the coverage ledger and stores anything newer than ingestion has. RPC serves only about seven days of events, so a longer ingestion gap cannot be repaired from events; the contracts always hold the latest figure. Recovered rows are marked `"source": "chain"` and carry no `tx_hash`. Reading is simulation, so it needs no key and runs even on an instance that cannot sign. |
 | **stellar.toml sync** | Resolves each issuer's `home_domain`, reads its SEP-1 `stellar.toml`, and stores the matching `[[CURRENCIES]]` entry, including `attestation_of_reserve`. |
 | **Retention** | Nightly, deletes supply snapshots, reserve reports and unreferenced breakdowns older than `RETENTION_DAYS`, then vacuums the affected tables. `0` keeps everything forever. |
+| **Partitions** | Hourly, makes sure `reserve_reports` has a partition for this month and the next two. |
+| **Backup** | Copies the database to S3-compatible storage every `BACKUP_INTERVAL` and keeps the newest `BACKUP_KEEP`. Off until `BACKUP_S3_BUCKET` is set. |
 | **Anomaly summary email** | Optional. Once a day at `ANOMALY_EMAIL_SEND_AT` (UTC), emails a summary of the previous 24 hours through SendGrid or Mailgun: supply drops, coverage shortfalls, stale supply, failed reserve-document checks, disputes, freezes and dead-lettered webhooks. Each day's summary is sent once, however many instances run. |
 | **stellar.toml sync** | Resolves each issuer's `home_domain`, reads its SEP-1 `stellar.toml`, and stores the matching `[[CURRENCIES]]` entry, including `attestation_of_reserve`. Successful fetches are SHA-256 tracked per issuer; changes are logged and can be delivered to registered webhooks. |
 
@@ -433,6 +435,32 @@ the replay updates them idempotently instead of deleting them.
 job deletes older snapshots, reports and breakdowns that no surviving snapshot
 still references, then vacuums the affected tables. It logs the row counts it
 removed.
+
+`reserve_reports` is partitioned by the UTC month of `posted_at`, so a month of
+reports that expired as a whole is dropped rather than deleted row by row, and a
+date-bounded query reads only the months it covers.
+
+### Backups
+
+Set `BACKUP_S3_BUCKET` (and `BACKUP_S3_ENDPOINT` for anything but AWS S3) to
+back the database up every `BACKUP_INTERVAL`. The same can be done by hand:
+
+```bash
+go run ./cmd/plimsoll-indexer backup          # take one now
+go run ./cmd/plimsoll-indexer backup -list    # list what is stored
+go run ./cmd/plimsoll-indexer restore         # newest backup into an empty database
+```
+
+See [Backups](docs/runbook.md#backups) in the runbook for restoring over
+existing data and across versions.
+
+### Metrics of one-off commands
+
+`backfill`, `backfill-event-type`, `reindex`, `replay`, `migrate`, `verify`,
+`backup` and `restore` end before Prometheus could scrape them. With
+`PUSHGATEWAY_URL` set, each pushes its outcome to a
+[Pushgateway](https://github.com/prometheus/pushgateway) when it finishes; see
+[Metrics of one-off commands](docs/runbook.md#metrics-of-one-off-commands).
 
 ### Anomaly summary email
 

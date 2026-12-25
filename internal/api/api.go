@@ -44,6 +44,8 @@ import (
 // Reader is what the API needs from storage.
 type Reader interface {
 	Ping(ctx context.Context) error
+	// DBHealth backs /v1/health/db.
+	DBHealth(ctx context.Context) (store.DBHealth, error)
 	ListAssets(ctx context.Context) ([]coverage.Asset, error)
 	SearchAssets(ctx context.Context, q string) ([]coverage.Asset, error)
 	GetAsset(ctx context.Context, sac string) (coverage.Asset, error)

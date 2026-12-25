@@ -20,6 +20,9 @@ One process (`cmd/plimsoll-indexer`) runs these jobs and an HTTP server on
 | Coverage alerts | `webhooks` | `WEBHOOK_INTERVAL` (1m) | no |
 | Supply poster | `poster` | `POST_INTERVAL` (15m), reposts after `REPOST_AFTER` (6h) | yes, `SUPPLY_POSTER_SECRET` |
 | RPC drift monitor | `rpc-drift` | `INGEST_INTERVAL` (10s) | no |
+| Retention | `retention` | 24h, off with `RETENTION_DAYS=0` | no |
+| Report partitions | `partitions` | 1h | no |
+| Database backup | `backup` | `BACKUP_INTERVAL` (24h), checked every 15 minutes; off without `BACKUP_S3_BUCKET` | no |
 | Keep-awake | `keepawake` | `KEEP_AWAKE_INTERVAL` (10m) | no |
 
 Ingest, the reporter watcher and reconcile run once before the server starts
@@ -85,6 +88,16 @@ documented below and prints a table of variable, expected type, current value
 | `REPORTER_INTERVAL` | `5s` | How often registry reporter events are polled on their own cursor, so a registration reaches `/v1/reporters` within about one ledger. |
 | `INGEST_EVENT_TYPES` | empty (all) | Comma-separated event types to index. The rest stay in `raw_events` only; see "Indexing only some event types" in the README. |
 | `HTTP_KEEPALIVE_TIMEOUT` | `90s` | How long an idle HTTP/2 connection to Horizon or Soroban RPC is kept open for reuse. |
+| `BACKUP_S3_BUCKET` | empty | Bucket for database backups. Empty disables them. |
+| `BACKUP_S3_ENDPOINT` | empty | URL of an S3-compatible service (MinIO, R2, B2). Empty means AWS S3. |
+| `BACKUP_S3_REGION` | `us-east-1` | Region of the bucket. Cloudflare R2 uses `auto`. |
+| `BACKUP_S3_PREFIX` | empty | Put in front of every object name, for example `plimsoll/testnet/`. |
+| `BACKUP_S3_PATH_STYLE` | `false` | `true` puts the bucket in the URL's path, which MinIO usually needs. |
+| `BACKUP_S3_ACCESS_KEY_ID`, `BACKUP_S3_SECRET_ACCESS_KEY` | empty | Set both, or neither to use the AWS SDK's usual credentials. |
+| `BACKUP_INTERVAL` | `24h` | A backup is taken once the newest one in the bucket is this old. |
+| `BACKUP_KEEP` | `7` | How many backups are kept. `0` keeps all of them. |
+| `PUSHGATEWAY_URL` | empty | Prometheus Pushgateway the one-off subcommands push to. Empty disables it. |
+| `PUSHGATEWAY_USERNAME`, `PUSHGATEWAY_PASSWORD` | empty | Basic auth for the Pushgateway. Credentials inside the URL are refused. |
 | `INGEST_BATCH_SIZE` | `200` | Maximum events requested per `getEvents` page. Raise for throughput or lower for smaller transactions. |
 | `DB_QUERY_TIMEOUT` | `30s` | Default Postgres query timeout when the read and write timeouts are unset. |
 | `DB_READ_TIMEOUT` | `DB_QUERY_TIMEOUT` | Timeout for read queries (`SELECT`, `SHOW`, `EXPLAIN`). |
@@ -186,6 +199,13 @@ only the selected types.
 
 Other checks:
 
+- `GET /v1/health/db` runs a trivial query and returns
+  `{"ok":true,"latencyMs":0.41,"openConnections":4,"idleConnections":3}`. The
+  latency includes waiting for a pooled connection, so a high value with
+  `idleConnections` at 0 means the pool is exhausted rather than Postgres slow.
+  After 2 seconds it gives up and answers `503 db_unavailable` with the same
+  fields under `details`. Use it for diagnosis and dashboards; keep the
+  platform's health check on `/healthz`.
 - `GET /v1/assets` shows each asset's latest supply snapshot and its age.
 - `GET /v1/network` shows the contract ids and URLs the instance is using.
 - Verify a snapshot end to end with
@@ -199,6 +219,31 @@ latest ledger each configured endpoint reported, and
 answered. Alert when the drift stays above `MAX_RPC_DRIFT_LEDGERS`: a lagging
 endpoint serves stale events. Monitoring is otherwise `/healthz`, the API and
 the logs.
+
+`plimsoll_backup_last_success_timestamp_seconds` is there too when backups are
+on: alert when `time() - plimsoll_backup_last_success_timestamp_seconds` exceeds
+twice `BACKUP_INTERVAL`.
+
+### Metrics of one-off commands
+
+With `PUSHGATEWAY_URL` set, `backfill`, `backfill-event-type`, `reindex`,
+`replay`, `migrate`, `verify`, `backup` and `restore` push to it when they
+finish, whether they succeeded or not. The long-running service never pushes; it
+is scraped at `/metrics`. Everything is labelled `job="plimsoll-indexer-batch"`
+and `command="<subcommand>"`:
+
+| Metric | Meaning |
+| --- | --- |
+| `plimsoll_batch_last_run_timestamp_seconds` | When the command last finished. |
+| `plimsoll_batch_last_success_timestamp_seconds` | When it last exited 0. A failed run leaves it as it was. |
+| `plimsoll_batch_duration_seconds` | How long the last run took. |
+| `plimsoll_batch_exit_code` | Exit code of the last run. |
+| `plimsoll_events_ingested_total`, `plimsoll_reports_ingested_total`, `plimsoll_db_query_duration_seconds` | What the last run did. They start at zero each run, so read them as values and not with `rate()`. |
+
+Set `honor_labels: true` on the scrape of the Pushgateway, or Prometheus renames
+the `job` label. A push that fails prints `metrics not pushed` to stderr and
+does not change the command's exit code. A process killed with `SIGKILL` pushes
+nothing, so alert on the age of the last success too.
 
 ## Logs to watch
 
@@ -223,6 +268,10 @@ Logs are JSON (`log/slog`). Key messages:
 | warn | `recovered a supply snapshot / reserve report from contract state...` | The reconciler filled a gap. Rows are marked `"source": "chain"` with no `tx_hash`. |
 | info | `coverage below webhook threshold` (`webhook_id`, `sac`, `bps`, `min_bps`) | A registered alert fired. |
 | warn | `webhook delivery failed` (`webhook_id`, `delivery_id`, `status`, `retry_at`) | Delivery will be retried with backoff, at most five attempts in total. |
+| error | `job failed` with `job=backup` | No backup was stored; the old ones are untouched. It is retried every 15 minutes. |
+| info | `database backed up` (`key`, `bytes`, `rows`, `duration`) | A backup was stored. |
+| warn | `old backups not deleted` | The new backup is stored, but the bucket refused a list or delete. Check the credentials' permissions. |
+| info | `created report partitions` (`count`) | New months of `reserve_reports` are ready. Expected once a month. |
 | info | `supply posting disabled (no poster secret configured)` | Expected on read-only instances. |
 | info | `secrets loaded` (`provider`) | Credentials were read from `ssm` or `gcp`. The values themselves are never logged. |
 | info | `supply cross-check disabled (HORIZON_CHECK_URL not set)` | The poster signs on one Horizon's word. |
@@ -303,12 +352,60 @@ up.
 the two contract ids and `START_LEDGER` for that deployment. Use a fresh
 database: one database holds one network's history.
 
-**Database restore or loss.** The schema recreates itself. Ingestion restarts
+**Database restore or loss.** With backups enabled, see [Backups](#backups).
+Without one the schema recreates itself. Ingestion restarts
 from `START_LEDGER` and is clamped to RPC retention; older events cannot be
 recovered from RPC, but the reconciler restores the latest supply and report
 state from the contracts. A backup that holds `raw_events` can rebuild the
 typed tables with `plimsoll-indexer replay`. Breakdowns for old snapshots can be lost: they are
 stored only in this database.
+
+## Backups
+
+A backup is one object, `<prefix>plimsoll-<UTC time>.tar.gz`, holding the rows
+of every table as of a single moment. Reads, ingestion and posting carry on
+while it is taken. The credentials need to list the bucket and to get, put and
+delete objects in it, and to abort multipart uploads. Keep the bucket private:
+a backup contains everything the database does, including encrypted webhook
+secrets and hashed API keys.
+
+Whether a backup is due is judged by the newest one in the bucket, so restarts
+add none, and instances sharing a database take turns. Give two databases
+different prefixes: they would otherwise count, and delete, each other's
+backups. An upload that fails or is interrupted leaves no object behind.
+
+To restore:
+
+1. Stop every indexer that uses the target database.
+2. Use the indexer version that wrote the backup. Only data is stored, and the
+   schema comes from the binary; a mismatch is refused with the version to use.
+3. Run `plimsoll-indexer restore` with the same `BACKUP_S3_*` variables and
+   `DATABASE_URL` set to the target. It takes the newest backup; `-key` picks
+   another one from `plimsoll-indexer backup -list`.
+4. Start the indexer. It continues from the restored cursor, and what happened
+   since the backup is ingested again as far as RPC retention reaches.
+
+A restore runs in one transaction: if the backup is damaged or anything fails,
+the database is left as it was. A database that holds rows is refused unless
+`-force` is given, which **deletes them**. Try a restore into a scratch database
+from time to time; a backup nobody has restored is not known to work.
+
+An archive can be read without the indexer, too: `tables/<table>/*.copy` are
+chunks in Postgres `COPY` text format, and `manifest.json` lists the columns.
+
+## Report partitions
+
+`reserve_reports` is partitioned by the UTC month of `posted_at`, as
+`reserve_reports_YYYY_MM`. The `partitions` job keeps the current month and the
+next two ready. A report of any other month goes to `reserve_reports_default`,
+so ingestion never depends on the job, and the job moves it to a partition of
+its own afterwards.
+
+Migration `0017` rewrites the table in one transaction when the first instance
+of this version starts. Reads and writes of reports wait for it, so on a
+database with millions of reports deploy it in a quiet moment, with free disk
+space for a second copy of the table. An instance of an older version cannot
+store reports once it has run; do not leave one running next to the new one.
 
 ## Local network testing
 

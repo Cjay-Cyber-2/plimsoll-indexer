@@ -265,6 +265,42 @@ type Config struct {
 	// behaviour a ledger without that entry point supports. A refused batch
 	// falls back to individual posts, so raising this cannot lose a snapshot.
 	PosterMaxBatch int64
+
+	// Backup is where and how often the database is backed up.
+	Backup Backup
+	// Pushgateway is where the one-off subcommands push their metrics.
+	Pushgateway Pushgateway
+}
+
+// Backup configures database backups to S3-compatible storage.
+type Backup struct {
+	// Bucket is where backups are stored. Empty disables them.
+	Bucket string
+	// Endpoint is the URL of a service other than AWS S3, such as MinIO,
+	// Cloudflare R2 or Backblaze B2. Empty means AWS.
+	Endpoint string
+	Region   string
+	// Prefix goes in front of every object name, so a bucket can be shared.
+	Prefix string
+	// PathStyle puts the bucket in the URL's path instead of its host name.
+	PathStyle bool
+	// AccessKeyID and SecretAccessKey are the credentials. Both empty leaves
+	// them to the AWS SDK: environment, shared config or instance role.
+	AccessKeyID     string
+	SecretAccessKey string
+	Interval        time.Duration
+	// Keep is how many backups are kept. Zero keeps all of them.
+	Keep int
+}
+
+// Enabled reports whether backups are configured.
+func (b Backup) Enabled() bool { return b.Bucket != "" }
+
+// Pushgateway is a Prometheus Pushgateway. An empty URL disables pushing.
+type Pushgateway struct {
+	URL      string
+	Username string
+	Password string
 }
 
 // Field is one environment variable's entry in a Report.
@@ -586,6 +622,8 @@ func Validate() (Config, Report) {
 	c.loadRateLimits(&rep)
 	c.loadRequestLimits(&rep)
 	c.loadQueryCache(&rep)
+	c.loadBackup(&rep)
+	c.loadPushgateway(&rep)
 
 	i = rep.add("KEEP_AWAKE_URL", `URL or "none"`, c.KeepAwakeURL, false, false)
 	if c.KeepAwakeURL != "" {
@@ -860,6 +898,92 @@ func (c *Config) loadWebhooks(rep *Report) {
 	}
 }
 
+// loadBackup reads the BACKUP_* variables. BACKUP_INTERVAL is read with the
+// other durations.
+func (c *Config) loadBackup(rep *Report) {
+	b := &c.Backup
+	b.Bucket = strings.TrimSpace(os.Getenv("BACKUP_S3_BUCKET"))
+	rep.add("BACKUP_S3_BUCKET", "string; empty disables backups", b.Bucket, false, false)
+
+	b.Endpoint = strings.TrimRight(os.Getenv("BACKUP_S3_ENDPOINT"), "/")
+	i := rep.add("BACKUP_S3_ENDPOINT", "URL; empty means AWS S3", b.Endpoint, false, false)
+	if b.Endpoint != "" {
+		if err := validateURL(b.Endpoint); err != nil {
+			rep.fail(i, fmt.Errorf("BACKUP_S3_ENDPOINT: %w", err))
+		}
+	}
+
+	b.Region = envOr("BACKUP_S3_REGION", "us-east-1")
+	rep.add("BACKUP_S3_REGION", "string", b.Region, false, false)
+	b.Prefix = os.Getenv("BACKUP_S3_PREFIX")
+	rep.add("BACKUP_S3_PREFIX", "string", b.Prefix, false, false)
+
+	pathStyle := envOr("BACKUP_S3_PATH_STYLE", "false")
+	i = rep.add("BACKUP_S3_PATH_STYLE", "boolean", pathStyle, false, false)
+	enabled, err := strconv.ParseBool(pathStyle)
+	if err != nil {
+		rep.fail(i, fmt.Errorf("BACKUP_S3_PATH_STYLE: %w", err))
+	}
+	b.PathStyle = enabled
+
+	b.AccessKeyID = os.Getenv("BACKUP_S3_ACCESS_KEY_ID")
+	b.SecretAccessKey = os.Getenv("BACKUP_S3_SECRET_ACCESS_KEY")
+	i = rep.add("BACKUP_S3_ACCESS_KEY_ID", "string", b.AccessKeyID, false, true)
+	secretIdx := rep.add("BACKUP_S3_SECRET_ACCESS_KEY", "string", b.SecretAccessKey, false, true)
+	if (b.AccessKeyID == "") != (b.SecretAccessKey == "") {
+		err := errors.New("BACKUP_S3_ACCESS_KEY_ID and BACKUP_S3_SECRET_ACCESS_KEY must be configured together")
+		rep.fail(i, err)
+		rep.mark(secretIdx, err)
+	}
+
+	keep := envOr("BACKUP_KEEP", "7")
+	i = rep.add("BACKUP_KEEP", "non-negative integer", keep, false, false)
+	n, err := strconv.Atoi(keep)
+	if err != nil || n < 0 {
+		rep.fail(i, fmt.Errorf("BACKUP_KEEP must be a non-negative integer, got %q", keep))
+		return
+	}
+	b.Keep = n
+}
+
+func (c *Config) loadPushgateway(rep *Report) {
+	p, err := LoadPushgateway()
+	c.Pushgateway = p
+	// A URL with credentials in it is an error, and must not be printed.
+	i := rep.add("PUSHGATEWAY_URL", "URL; empty disables pushing", p.URL, false, strings.Contains(p.URL, "@"))
+	rep.add("PUSHGATEWAY_USERNAME", "string", p.Username, false, false)
+	rep.add("PUSHGATEWAY_PASSWORD", "string", p.Password, false, true)
+	if err != nil {
+		rep.fail(i, err)
+	}
+}
+
+// LoadPushgateway reads the PUSHGATEWAY_* variables alone, for subcommands that
+// run without the rest of the configuration.
+func LoadPushgateway() (Pushgateway, error) {
+	p := Pushgateway{
+		URL:      strings.TrimRight(strings.TrimSpace(os.Getenv("PUSHGATEWAY_URL")), "/"),
+		Username: os.Getenv("PUSHGATEWAY_USERNAME"),
+		Password: os.Getenv("PUSHGATEWAY_PASSWORD"),
+	}
+	if p.URL == "" {
+		return p, nil
+	}
+	// Errors about the URL are logged, so it must not carry the password. The
+	// parse error is dropped because it quotes the URL.
+	u, err := url.Parse(p.URL)
+	if err != nil {
+		return p, errors.New("PUSHGATEWAY_URL is not a valid URL")
+	}
+	if u.User != nil {
+		return p, errors.New("PUSHGATEWAY_URL must not contain credentials; use PUSHGATEWAY_USERNAME and PUSHGATEWAY_PASSWORD")
+	}
+	if err := validateURL(p.URL); err != nil {
+		return p, fmt.Errorf("PUSHGATEWAY_URL: %w", err)
+	}
+	return p, nil
+}
+
 // minInterval is the floor for intervals whose tick hits an external service
 // (RPC, Horizon, or an HTTP endpoint).
 const minInterval = time.Second
@@ -888,6 +1012,7 @@ func (c *Config) loadDurations(rep *Report) {
 		{name: "REPORTER_SCORE_GRACE", def: "720h", dst: &c.ReporterScoreGrace, zeroDisables: true},
 		{name: "EVENT_DLQ_INTERVAL", def: "1m", dst: &c.EventDLQInterval},
 		{name: "EVENT_DLQ_RETRY_BASE", def: "30s", dst: &c.EventDLQRetryBase},
+		{name: "BACKUP_INTERVAL", def: "24h", dst: &c.Backup.Interval, external: true},
 		{name: "RPC_FAILOVER_COOLDOWN", def: "30s", dst: &c.RPCFailoverCooldown, zeroDisables: true},
 		{name: "REDIS_CACHE_TTL", def: "30s", dst: &c.RedisCacheTTL},
 		{name: "SHUTDOWN_TIMEOUT", def: "30s", dst: &c.ShutdownTimeout},
@@ -1310,6 +1435,12 @@ func (c Config) redact() Config {
 	}
 	if c.DatabasePassword != "" {
 		c.DatabasePassword = "[REDACTED]"
+	}
+	if c.Backup.SecretAccessKey != "" {
+		c.Backup.SecretAccessKey = "[REDACTED]"
+	}
+	if c.Pushgateway.Password != "" {
+		c.Pushgateway.Password = "[REDACTED]"
 	}
 	if c.DatabaseReadReplicaPassword != "" {
 		c.DatabaseReadReplicaPassword = "[REDACTED]"

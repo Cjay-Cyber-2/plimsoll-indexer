@@ -110,6 +110,10 @@ func (f *fake) AssetDiversity(_ context.Context, sac string) (*coverage.Diversit
 	return f.diversity[sac], nil
 }
 
+func (f *fake) DBHealth(context.Context) (store.DBHealth, error) {
+	return store.DBHealth{Latency: 1500 * time.Microsecond, OpenConnections: 4, IdleConnections: 3}, nil
+}
+
 func (f *fake) TimeLockedActions(_ context.Context, status, contract string, limit int) ([]store.TimeLockedAction, error) {
 	var out []store.TimeLockedAction
 	for _, a := range f.timeLocked {

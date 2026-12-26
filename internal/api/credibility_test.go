@@ -1,15 +1,14 @@
 package api
 
 import (
-	"context"
-	"encoding/json"
-	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
 	"io"
 	"log/slog"
 	"math/big"
 	"net/http"
-	"net/http/httptest"
 	"testing"
+
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
 )
 
 func TestCredibilityWeightsEndpoint(t *testing.T) {
@@ -84,7 +83,7 @@ func TestAssetBondEndpoint(t *testing.T) {
 		{Reporter: "GUNKNOWN", Tier: coverage.TierIssuerSigned, ReportCount: 1, LastReportAsOf: now},
 		{Reporter: "GKNOWN", Name: &name, Tier: coverage.TierAuditorSigned, ReportCount: 3, LastReportAsOf: now, Stake: large},
 	}}
-	srv := serverFor(f, testLogger())
+	srv := serverFor(f)
 	defer srv.Close()
 
 	body := get(t, srv, "/v1/assets/"+sac+"/bond", http.StatusOK)
@@ -131,30 +130,26 @@ func TestAssetBondRejectsInvalidAssetAndTier(t *testing.T) {
 }
 
 func TestHandleReporterAssets(t *testing.T) {
-	db := &mockStore{
-		reporterAssetsFunc: func(ctx context.Context, address string) ([]string, error) {
-			if address == "GVALID" {
-				return []string{"CCAS1", "CCAS2"}, nil
-			}
-			return []string{}, nil
-		},
-	}
-	s := &Server{db: db, log: testLogger()}
-	router := s.routes()
+	f := newFake()
+	f.reporterList = []coverage.Reporter{{Address: "GVALID", Role: coverage.RoleAuditor, Name: "Acme", Active: true}}
+	f.reporterAssets = map[string][]store.ReporterAssetRecord{"GVALID": {
+		{SAC: "CCAS1", Issuer: "GISSUER1", Code: "AAA", Tier: coverage.TierAuditorSigned, ReportCount: 2, LastReportAsOf: now},
+		{SAC: "CCAS2", Issuer: "GISSUER2", Code: "BBB", Tier: coverage.TierTranscribed, ReportCount: 1, LastReportAsOf: now},
+	}}
+	srv := serverFor(f)
+	defer srv.Close()
 
-	req := httptest.NewRequest("GET", "/v1/reporters/GVALID/assets", nil)
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rec.Code)
+	body := get(t, srv, "/v1/reporters/GVALID/assets", http.StatusOK)
+	assets, ok := body["assets"].([]any)
+	if !ok || len(assets) != 2 {
+		t.Fatalf("assets = %+v, want 2", body["assets"])
 	}
-
-	var assets []string
-	if err := json.Unmarshal(rec.Body.Bytes(), &assets); err != nil {
-		t.Fatalf("decode json: %v", err)
+	first := assets[0].(map[string]any)
+	if first["sac"] != "CCAS1" || first["code"] != "AAA" ||
+		first["tier"] != "auditor_signed" || first["report_count"].(float64) != 2 {
+		t.Errorf("first asset = %+v", first)
 	}
-	if len(assets) != 2 || assets[0] != "CCAS1" || assets[1] != "CCAS2" {
-		t.Fatalf("assets = %v, want [CCAS1, CCAS2]", assets)
+	if assets[1].(map[string]any)["sac"] != "CCAS2" {
+		t.Errorf("second asset = %+v", assets[1])
 	}
 }

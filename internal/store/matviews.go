@@ -169,5 +169,9 @@ func (s *Store) RefreshMaterializedView(ctx context.Context, name string, concur
 		out.View, out.Concurrently, out.Trigger, out.StartedAt, out.DurationMs); err != nil {
 		return out, fmt.Errorf("record refresh of %s: %w", name, err)
 	}
+	if err := recordAudit(ctx, conn, "", "materialized_view.refresh", "materialized_view", name,
+		map[string]any{"concurrently": concurrently, "trigger": trigger, "duration_ms": out.DurationMs}); err != nil {
+		return out, err
+	}
 	return out, nil
 }

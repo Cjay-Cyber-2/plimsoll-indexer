@@ -2,36 +2,38 @@ package api
 
 import (
 	"net/http"
+	"time"
 )
 
-// HandleListAssetWatchers lists watchers subscribed to an asset.
+// Watcher is one address subscribed to an asset's coverage updates.
+type Watcher struct {
+	Address      string    `json:"address"`
+	SubscribedAt time.Time `json:"subscribed_at"`
+	Ledger       int64     `json:"ledger"`
+}
+
+// assetWatchers lists the watchers subscribed to an asset.
 func (s *Server) assetWatchers(w http.ResponseWriter, r *http.Request) {
 	sac, ok := parseSAC(w, r)
 	if !ok {
 		return
-		}
-	limit, _, ok := parseLimit(w, r), 0, true
+	}
+	limit, ok := parseLimit(w, r)
 	if !ok {
 		return
 	}
-	offset := 0
 	if !s.requireAsset(w, r, sac) {
 		return
 	}
-	watchers, err := s.store.GetAssetWatchers(r.Context(), sac, limit, offset)
+	const offset = 0
+	watchers, err := s.Store.GetAssetWatchers(r.Context(), sac, limit, offset)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
-	resp := map[string]any{
-		"watchers": watchers,
-	}
+	resp := map[string]any{"watchers": watchers}
 	if len(watchers) == limit {
 		resp["next_offset"] = offset + len(watchers)
 	}
 	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) HandleListAssetWatchers(w http.ResponseWriter, r *http.Request) {
-	s.assetWatchers(w, r)
 }

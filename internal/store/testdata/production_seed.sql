@@ -20,6 +20,14 @@ INSERT INTO reserve_reports (event_id, sac, tier, amount, as_of, reporter, doc_h
     ('report-1', 'CSAC1', 1, 9000000000000, '2026-10-01T12:00:00Z', 'GREPORTER', 'doc-1', 'https://issuer.example/1', 112, '2026-10-02T01:00:00Z', 'tx-3'),
     ('report-2', 'CSAC1', 1, 9100000000000, '2026-10-02T12:00:00Z', 'GREPORTER', 'doc-2', 'https://issuer.example/2', 122, '2026-10-03T01:00:00Z', 'tx-4'),
     ('report-3', 'CSAC1', 3, 9100000000000, '2026-10-02T12:00:00Z', 'GAUDITOR', 'doc-2', '', 123, '2026-10-03T02:00:00Z', 'tx-5');
+-- Rows for the current month and the next two, whose partitions 0017 always
+-- creates (now, now+1, now+2); posted_at is relative to now so every one of
+-- those partitions holds a row however much time has passed since this file
+-- was written (TestProductionSeedFillsEveryTable).
+INSERT INTO reserve_reports (event_id, sac, tier, amount, as_of, reporter, doc_hash, doc_uri, posted_ledger, posted_at, tx_hash) VALUES
+    ('report-part-0', 'CSAC1', 1, 9000000000000, '2026-10-01T12:00:00Z', 'GREPORTER', 'doc-p0', 'https://issuer.example/p0', 130, (date_trunc('month', now() AT TIME ZONE 'UTC') + interval '2 days') AT TIME ZONE 'UTC', 'tx-p0'),
+    ('report-part-1', 'CSAC1', 1, 9000000000000, '2026-10-01T12:00:00Z', 'GREPORTER', 'doc-p1', 'https://issuer.example/p1', 131, (date_trunc('month', now() AT TIME ZONE 'UTC') + interval '1 month 2 days') AT TIME ZONE 'UTC', 'tx-p1'),
+    ('report-part-2', 'CSAC1', 1, 9000000000000, '2026-10-01T12:00:00Z', 'GREPORTER', 'doc-p2', 'https://issuer.example/p2', 132, (date_trunc('month', now() AT TIME ZONE 'UTC') + interval '2 months 2 days') AT TIME ZONE 'UTC', 'tx-p2');
 INSERT INTO raw_events (id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr) VALUES
     ('supply-1', 'CLEDGER', 111, '2026-10-02T00:00:00Z', 'tx-1', '{AAAA}', 'AAAA'),
     ('report-1', 'CLEDGER', 112, NULL, 'tx-3', '{AAAA,BBBB}', 'AAAA');
@@ -46,6 +54,10 @@ INSERT INTO coverage_bonds (reporter, balance, total_deposited, total_forfeited,
 
 INSERT INTO disputes (event_id, sac, report_as_of, reporter, disputer, status, opened_ledger, opened_at)
     VALUES ('dispute-1', 'CSAC1', '2026-10-01T12:00:00Z', 'GREPORTER', 'GDISPUTER', 'open', 118, '2026-10-02T03:00:00Z');
+INSERT INTO dispute_bonds (locked_event_id, sac, report_as_of, disputer, amount, status, locked_ledger, locked_at, locked_tx_hash)
+    VALUES ('bond-lock-1', 'CSAC1', '2026-10-01T12:00:00Z', 'GDISPUTER', 100000000, 'locked', 118, '2026-10-02T03:00:00Z', 'tx-bond');
+INSERT INTO event_dlq (event_id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr, last_error, attempts)
+    VALUES ('dlq-event-1', 'CLEDGER', 119, '2026-10-02T03:00:05Z', 'tx-dlq', '{AAAA}', 'AAAA', 'missing field "amount"', 1);
 INSERT INTO watcher_subscriptions (sac, reporter, as_of, disputer, status, opened_ledger, opened_at)
     VALUES ('CSAC1', 'GREPORTER', '2026-10-01T12:00:00Z', 'GDISPUTER', 'open', 118, '2026-10-02T03:00:00Z');
 INSERT INTO vaults (sac, vault_address, reserve_balance, threshold_bps) VALUES ('CSAC1', 'CVAULT', 7500000000, 10000);
@@ -70,5 +82,19 @@ INSERT INTO coverage_webhook_deliveries (webhook_id, payload) SELECT id, '{}' FR
 INSERT INTO materialized_view_refreshes (view_name, is_concurrent, triggered_by, started_at, duration_ms)
     VALUES ('latest_coverage', true, 'api', '2026-10-02T05:00:00Z', 42);
 INSERT INTO webhook_delivery_queue (url, payload, next_retry_at) VALUES ('https://receiver.example/a', '{}', '2026-10-02T06:00:00Z');
+INSERT INTO audit_trail (actor, action, entity_type, entity_id, details)
+    VALUES ('admin', 'webhook.create', 'webhook', '1', '{"url":"https://receiver.example/a"}');
+
+INSERT INTO surplus_distributions (sac, event_id, group_id, coverage_bps, floor_bps, surplus_bps, surplus_amount, supply_amount, reserve_amount, tier, as_of, ledger, closed_at) VALUES
+    ('CSAC1', 'surplus-event-1', 'group-1', 9800, 9100, 700, '700', '10000', '9800', 2, '2026-10-02T04:00:00Z', 121, '2026-10-02T04:00:05Z');
+
+INSERT INTO asset_aliases (old_sac, new_sac, aliased_ledger, aliased_at, tx_hash, event_id) VALUES
+    ('CSAC1', 'CSAC2', 110, '2026-10-02T01:00:00Z', 'alias-tx-1', 'seed-alias-1');
+INSERT INTO asset_freezes (sac, frozen, reason, frozen_by, frozen_ledger, frozen_at, frozen_tx_hash, event_id) VALUES
+    ('CSAC1', true, 'migrated', 'GADMIN', 111, '2026-10-02T02:00:00Z', 'freeze-tx-1', 'seed-freeze-1');
+INSERT INTO asset_tags (sac, tags, updated_ledger, updated_at, event_id) VALUES
+    ('CSAC1', ARRAY['stablecoin', 'fiat'], 112, '2026-10-02T03:00:00Z', 'seed-tags-1');
+INSERT INTO anomaly_email_runs (window_end, window_start, status, attempts, locked_until, provider, recipients, anomalies, message_id, started_at, finished_at) VALUES
+    ('2026-10-02T08:00:00Z', '2026-10-01T08:00:00Z', 'sent', 1, '2026-10-02T08:05:00Z', 'sendgrid', 2, 3, 'msg-1', '2026-10-02T08:00:01Z', '2026-10-02T08:00:03Z');
 
 REFRESH MATERIALIZED VIEW latest_coverage;

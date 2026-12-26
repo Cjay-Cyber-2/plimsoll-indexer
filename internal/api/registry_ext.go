@@ -42,25 +42,21 @@ func (s *Server) bannedReporters(w http.ResponseWriter, r *http.Request) {
 		s.notImplemented(w)
 		return
 	}
-	limit, ok := parseLimit(w, r)
+	page, ok := parsePageRequest(w, r)
 	if !ok {
 		return
 	}
-	offset, ok := parseOffset(w, r)
-	if !ok {
-		return
-	}
-	list, total, err := reader.BannedReporters(r.Context(), limit, offset)
+	list, total, err := reader.BannedReporters(r.Context(), page.Limit, page.Offset)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	if list == nil {
 		list = []store.BannedReporter{}
 	}
 	body := map[string]any{"banned_reporters": list}
-	if next := offset + len(list); int64(next) < total {
-		body["next_offset"] = next
+	if next := page.Offset + len(list); int64(next) < total {
+		setNextPage(body, page, &next)
 	}
 	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
 	writeJSON(w, http.StatusOK, body)
@@ -96,7 +92,7 @@ func (s *Server) reporterDelegation(w http.ResponseWriter, r *http.Request) {
 	}
 	d, err := reader.ReporterDelegation(r.Context(), address, limit)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	out := delegationJSON{

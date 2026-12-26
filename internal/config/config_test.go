@@ -83,9 +83,11 @@ func setBase(t *testing.T) {
 		"WEBHOOK_ADMIN_TOKEN", "WEBHOOK_API_KEYS", "WEBHOOK_ENCRYPTION_KEY", "WEBHOOK_SIGNING_SECRET",
 		"SECRETS_PROVIDER", "SUPPLY_POSTER_SECRET", "SUPPLY_POSTER_SECRET_FILE",
 		"SUPPLY_POSTER_SECRET_NAME", "DATABASE_PASSWORD_SECRET_NAME",
-		"DATABASE_POOL_MAX_CONNS", "DATABASE_POOL_MAX_CONN_IDLE_TIME", "DATABASE_AUTO_MIGRATE",
-		"API_KEY_AUTH_ENABLED",
+		"DATABASE_READ_REPLICA_URL", "DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME",
 		"METRICS_ENABLED", "LOG_LEVEL", "LOG_LEVEL_API", "LOG_LEVEL_WORKER", "LOG_LEVEL_INGEST",
+		"INGEST_BATCH_SIZE", "CORS_ORIGINS", "DB_QUERY_TIMEOUT", "DB_READ_TIMEOUT", "DB_WRITE_TIMEOUT",
+		"DB_MIGRATION_TIMEOUT", "DB_PING_TIMEOUT", "DB_QUERY_TIMEOUT_READ", "DB_QUERY_TIMEOUT_WRITE",
+		"DB_QUERY_TIMEOUT_MIGRATION",
 		"COVERAGE_GAP_LEDGERS",
 		"RATE_LIMIT_ENABLED", "RATE_LIMITING_ENABLED",
 		"RATE_LIMIT_PER_IP", "RATE_LIMIT_IP", "RATE_LIMIT_REQUESTS_PER_IP",
@@ -95,6 +97,7 @@ func setBase(t *testing.T) {
 		"RATE_LIMIT_KEY_RPM", "RATE_LIMIT_PER_KEY_RPM", "RATE_LIMIT_KEY_PER_MINUTE",
 		"RATE_LIMIT_PER_KEY_PER_MINUTE", "RATE_LIMIT_MAX_PER_KEY",
 		"RATE_LIMIT_WINDOW", "RATE_LIMIT_PERIOD",
+		"RPC_FAILOVER_COOLDOWN", "MAX_REQUEST_BODY_BYTES", "QUERY_CACHE_TTL", "QUERY_CACHE_TTLS",
 	} {
 		t.Setenv(k, "")
 	}
@@ -457,6 +460,32 @@ func TestLoadIngestWorkers(t *testing.T) {
 	}
 	if got.IngestWorkers != 1 {
 		t.Errorf("IngestWorkers = %d, want 1", got.IngestWorkers)
+	}
+}
+
+func TestLoadDatabaseReadReplica(t *testing.T) {
+	setBase(t)
+	t.Setenv("DATABASE_READ_REPLICA_URL", "postgresql://replica@db:5432/plimsoll")
+	t.Setenv("DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME", "/plimsoll/replica-db")
+
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DatabaseReadReplicaURL != "postgresql://replica@db:5432/plimsoll" ||
+		got.DatabaseReadReplicaPasswordName != "/plimsoll/replica-db" {
+		t.Fatalf("read replica config = %+v", got)
+	}
+
+	t.Setenv("DATABASE_READ_REPLICA_URL", "https://not-postgres.example")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DATABASE_READ_REPLICA_URL") {
+		t.Fatalf("want invalid replica URL error, got %v", err)
+	}
+
+	setBase(t)
+	t.Setenv("DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME", "/plimsoll/replica-db")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "requires DATABASE_READ_REPLICA_URL") {
+		t.Fatalf("want replica password without URL error, got %v", err)
 	}
 }
 
@@ -967,6 +996,52 @@ func TestEnvExampleDocumentsEveryVariable(t *testing.T) {
 	}
 }
 
+func TestRequestLimitsAndQueryCache(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.MaxRequestBodyBytes != 1<<20 {
+		t.Errorf("MaxRequestBodyBytes = %d, want 1 MiB", got.MaxRequestBodyBytes)
+	}
+	if got.QueryCacheTTL != 30*time.Second {
+		t.Errorf("QueryCacheTTL = %s, want 30s", got.QueryCacheTTL)
+	}
+	if got.RPCFailoverCooldown != 30*time.Second {
+		t.Errorf("RPCFailoverCooldown = %s, want 30s", got.RPCFailoverCooldown)
+	}
+
+	setBase(t)
+	t.Setenv("MAX_REQUEST_BODY_BYTES", "2048")
+	t.Setenv("QUERY_CACHE_TTL", "15s")
+	t.Setenv("QUERY_CACHE_TTLS", "/v1/stats=60s, /v1/assets=0s")
+	t.Setenv("RPC_FAILOVER_COOLDOWN", "0")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.MaxRequestBodyBytes != 2048 || got.QueryCacheTTL != 15*time.Second || got.RPCFailoverCooldown != 0 {
+		t.Fatalf("unexpected limits: body=%d ttl=%s cooldown=%s", got.MaxRequestBodyBytes, got.QueryCacheTTL, got.RPCFailoverCooldown)
+	}
+	if got.QueryCacheTTLs["/v1/stats"] != time.Minute || got.QueryCacheTTLs["/v1/assets"] != 0 {
+		t.Fatalf("QueryCacheTTLs = %v", got.QueryCacheTTLs)
+	}
+
+	for _, tc := range []struct{ name, value string }{
+		{"MAX_REQUEST_BODY_BYTES", "-1"},
+		{"QUERY_CACHE_TTL", "nope"},
+		{"QUERY_CACHE_TTLS", "bad-pattern"},
+		{"RPC_FAILOVER_COOLDOWN", "-1s"},
+	} {
+		setBase(t)
+		t.Setenv(tc.name, tc.value)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), tc.name) {
+			t.Errorf("%s=%q: want an error naming it, got %v", tc.name, tc.value, err)
+		}
+	}
+}
+
 // TestPostingEnabled verifies the PostingEnabled predicate.
 func TestPostingEnabled(t *testing.T) {
 	setBase(t)
@@ -1044,14 +1119,17 @@ func (s *stubProvider) Close() error { return nil }
 // values and that an unnamed one keeps its environment fallback.
 func TestResolveSecrets(t *testing.T) {
 	p := &stubProvider{values: map[string]string{
-		"/plimsoll/poster": "poster-from-backend",
-		"/plimsoll/db":     "db-from-backend",
+		"/plimsoll/poster":     "poster-from-backend",
+		"/plimsoll/db":         "db-from-backend",
+		"/plimsoll/replica-db": "replica-db-from-backend",
 	}}
 	cfg := Config{
-		SecretsProvider:      secrets.SSM,
-		PosterSecret:         "poster-from-env",
-		PosterSecretName:     "/plimsoll/poster",
-		DatabasePasswordName: "/plimsoll/db",
+		SecretsProvider:                 secrets.SSM,
+		PosterSecret:                    "poster-from-env",
+		PosterSecretName:                "/plimsoll/poster",
+		DatabasePasswordName:            "/plimsoll/db",
+		DatabaseReadReplicaURL:          "postgres://replica@db/plimsoll",
+		DatabaseReadReplicaPasswordName: "/plimsoll/replica-db",
 	}
 	if err := cfg.ResolveSecrets(context.Background(), p); err != nil {
 		t.Fatalf("ResolveSecrets: %v", err)
@@ -1061,6 +1139,24 @@ func TestResolveSecrets(t *testing.T) {
 	}
 	if cfg.DatabasePassword != "db-from-backend" {
 		t.Errorf("DatabasePassword = %q, want the backend value", cfg.DatabasePassword)
+	}
+	if cfg.DatabaseReadReplicaPassword != "replica-db-from-backend" {
+		t.Errorf("DatabaseReadReplicaPassword = %q, want the backend value", cfg.DatabaseReadReplicaPassword)
+	}
+}
+
+func TestResolveSecretsReportsReplicaSecretFailure(t *testing.T) {
+	p := &stubProvider{err: errors.New("access denied")}
+	cfg := Config{
+		DatabaseReadReplicaURL:          "postgres://replica@db/plimsoll",
+		DatabaseReadReplicaPasswordName: "/plimsoll/replica-db",
+	}
+	err := cfg.ResolveSecrets(context.Background(), p)
+	if err == nil || !strings.Contains(err.Error(), "DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME") {
+		t.Fatalf("want replica password lookup error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "/plimsoll/replica-db") {
+		t.Fatalf("replica secret error should name its key: %v", err)
 	}
 }
 
@@ -1115,25 +1211,33 @@ func TestResolveSecretsRejectsNilProvider(t *testing.T) {
 // whether credentials are set but never their values.
 func TestConfigLogValueRedactsCredentials(t *testing.T) {
 	cfg := Config{
-		Network:              "testnet",
-		SecretsProvider:      secrets.SSM,
-		DatabaseURL:          "postgres://plimsoll:db-password-value@db:5432/plimsoll",
-		PosterSecret:         "poster-secret-value",
-		DatabasePassword:     "db-password-value",
-		WebhookAdminToken:    "admin-token-value",
-		WebhookEncryptionKey: "encryption-key-value",
+		Network:                     "testnet",
+		SecretsProvider:             secrets.SSM,
+		DatabaseURL:                 "postgres://plimsoll:db-password-value@db:5432/plimsoll",
+		DatabaseReadReplicaURL:      "postgres://plimsoll:replica-db-password-value@replica:5432/plimsoll",
+		PosterSecret:                "poster-secret-value",
+		DatabasePassword:            "db-password-value",
+		DatabaseReadReplicaPassword: "replica-db-password-value",
+		WebhookAdminToken:           "admin-token-value",
+		WebhookEncryptionKey:        "encryption-key-value",
 	}
 	var buf bytes.Buffer
 	slog.New(slog.NewJSONHandler(&buf, nil)).Info("config", "config", cfg)
 	out := buf.String()
-	for _, leaked := range []string{"poster-secret-value", "db-password-value", "admin-token-value", "encryption-key-value", "postgres://"} {
+	for _, leaked := range []string{"poster-secret-value", "db-password-value", "replica-db-password-value", "admin-token-value", "encryption-key-value", "postgres://"} {
 		if strings.Contains(out, leaked) {
 			t.Errorf("log output %q leaks %q", out, leaked)
 		}
 	}
-	for _, want := range []string{`"poster_secret_set":true`, `"database_password_set":true`, `"secrets_provider":"ssm"`} {
+	for _, want := range []string{`"poster_secret_set":true`, `"database_password_set":true`, `"database_read_replica_url_set":true`, `"database_read_replica_password_set":true`, `"secrets_provider":"ssm"`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("log output %q missing %q", out, want)
+		}
+	}
+	formatted := fmt.Sprint(cfg)
+	for _, leaked := range []string{"postgres://", "db-password-value", "replica-db-password-value"} {
+		if strings.Contains(formatted, leaked) {
+			t.Errorf("Config.String() output %q leaks %q", formatted, leaked)
 		}
 	}
 }
@@ -1350,6 +1454,42 @@ func TestDatabasePoolAndMigrationConfiguration(t *testing.T) {
 		"DATABASE_POOL_MAX_CONNS":          "-1",
 		"DATABASE_POOL_MAX_CONN_IDLE_TIME": "-5m",
 		"DATABASE_AUTO_MIGRATE":            "maybe",
+	} {
+		t.Run(name, func(t *testing.T) {
+			setBase(t)
+			t.Setenv(name, value)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("%s=%q: err = %v, want an error naming it", name, value, err)
+			}
+		})
+	}
+}
+
+func TestDatabaseRetryConfiguration(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DatabaseConnectRetries != 5 || got.DatabaseRetryBaseDelay != 200*time.Millisecond || got.DatabaseRetryMaxDelay != 5*time.Second {
+		t.Fatalf("defaults = attempts %d, base %v, max %v", got.DatabaseConnectRetries, got.DatabaseRetryBaseDelay, got.DatabaseRetryMaxDelay)
+	}
+
+	t.Setenv("DATABASE_CONNECT_RETRIES", "8")
+	t.Setenv("DATABASE_RETRY_BASE_DELAY", "1s")
+	t.Setenv("DATABASE_RETRY_MAX_DELAY", "30s")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DatabaseConnectRetries != 8 || got.DatabaseRetryBaseDelay != time.Second || got.DatabaseRetryMaxDelay != 30*time.Second {
+		t.Fatalf("configured = attempts %d, base %v, max %v", got.DatabaseConnectRetries, got.DatabaseRetryBaseDelay, got.DatabaseRetryMaxDelay)
+	}
+
+	for name, value := range map[string]string{
+		"DATABASE_CONNECT_RETRIES":  "-1",
+		"DATABASE_RETRY_BASE_DELAY": "-1s",
+		"DATABASE_RETRY_MAX_DELAY":  "soon",
 	} {
 		t.Run(name, func(t *testing.T) {
 			setBase(t)

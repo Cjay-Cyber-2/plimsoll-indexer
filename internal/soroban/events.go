@@ -142,7 +142,7 @@ func Decode(e protocol.EventInfo) (any, error) {
 
 	d := decoder{topics: topics}
 	switch name {
-	case EventReportDisputed, EventDisputeResolved:
+	case EventReportDisputed, EventDisputeResolved, EventBondLocked, EventBondReleased:
 		return d.dispute(name, meta, value)
 	case EventAssetGroupSet, EventAssetGroupRemoved, EventGroupCoverageUpdated:
 		return d.assetGroup(name, meta, value), nil
@@ -153,6 +153,10 @@ func Decode(e protocol.EventInfo) (any, error) {
 		out := AssetListed{Meta: meta, SAC: d.topicAddr(1)}
 		out.Code = d.str(f, "code")
 		out.Issuer = d.addr(f, "issuer")
+		return out, d.wrap(e.ID, name)
+	case EventAssetAliased, EventAssetTagsUpdated, EventAssetFrozen, EventAssetUnfrozen:
+		// Succession, tags and freezes (asset_events.go).
+		out := decodeAssetEvent(name, meta, &d, value)
 		return out, d.wrap(e.ID, name)
 	case EventSupplyPosted:
 		f := d.fields(value)

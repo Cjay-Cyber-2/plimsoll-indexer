@@ -1,17 +1,16 @@
 package api
 
 import (
-	"log/slog"
-	"io"
 	"context"
 	"encoding/json"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
+	"io"
+	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"math/big"
-	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
 )
-
 
 func TestCredibilityWeightsEndpoint(t *testing.T) {
 	name := "Acme"

@@ -1,8 +1,6 @@
 package api
 
 import (
-	"io"
-	"log/slog"
 	"math/big"
 	"net/http"
 	"testing"
@@ -71,9 +69,6 @@ func TestCredibilityWeightsRejectsAndEmpties(t *testing.T) {
 		t.Errorf("an asset with no reporters = %+v, want an empty array and a zero total", body)
 	}
 }
-func testLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
-}
 
 func TestAssetBondEndpoint(t *testing.T) {
 	name := "Acme"
@@ -129,17 +124,19 @@ func TestAssetBondRejectsInvalidAssetAndTier(t *testing.T) {
 	}
 }
 
+const reporterAddr = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7"
+
 func TestHandleReporterAssets(t *testing.T) {
 	f := newFake()
-	f.reporterList = []coverage.Reporter{{Address: "GVALID", Role: coverage.RoleAuditor, Name: "Acme", Active: true}}
-	f.reporterAssets = map[string][]store.ReporterAssetRecord{"GVALID": {
+	f.reporterList = []coverage.Reporter{{Address: reporterAddr, Role: coverage.RoleAuditor, Name: "Acme", Active: true}}
+	f.reporterAssets = map[string][]store.ReporterAssetRecord{reporterAddr: {
 		{SAC: "CCAS1", Issuer: "GISSUER1", Code: "AAA", Tier: coverage.TierAuditorSigned, ReportCount: 2, LastReportAsOf: now},
 		{SAC: "CCAS2", Issuer: "GISSUER2", Code: "BBB", Tier: coverage.TierTranscribed, ReportCount: 1, LastReportAsOf: now},
 	}}
 	srv := serverFor(f)
 	defer srv.Close()
 
-	body := get(t, srv, "/v1/reporters/GVALID/assets", http.StatusOK)
+	body := get(t, srv, "/v1/reporters/"+reporterAddr+"/assets", http.StatusOK)
 	assets, ok := body["assets"].([]any)
 	if !ok || len(assets) != 2 {
 		t.Fatalf("assets = %+v, want 2", body["assets"])

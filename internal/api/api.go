@@ -653,7 +653,8 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		body["last_event_at"] = p.EventAt.UTC()
 		body["last_event_age_seconds"] = int64(s.Now().Sub(p.EventAt).Seconds())
 	}
-	writeJSON(w, http.StatusOK, body)
+	// ?fields=a,b trims the response to the named keys (#343).
+	writeJSON(w, http.StatusOK, filterFields(body, r))
 }
 
 // metrics serves the Prometheus figures: the gauges the workers publish, such
